@@ -1,0 +1,314 @@
+/* ==========================================================================
+   Obsidian & Warm Cream Precision — 1920×480 Sub-Screen Design System
+   Engineered for 8.8" 4:1 IPS (PSL8800, 218.8×54.7mm, 223 PPI)
+   High-legibility 2× typography + instant Warm Cream / Obsidian Dark toggle
+   ========================================================================== */
+
+:root,
+[data-theme="dark"] {
+  --bg-canvas: #080a0f;
+  --bg-stage-grad:
+    radial-gradient(880px 300px at 18% -15%, rgba(56, 189, 248, 0.08), transparent 70%),
+    radial-gradient(820px 300px at 84% 115%, rgba(165, 139, 255, 0.07), transparent 70%),
+    linear-gradient(180deg, #0b0e15 0%, #07090e 100%);
+  --grid-line: rgba(255, 255, 255, 0.02);
+
+  --card-bg: linear-gradient(180deg, rgba(20, 25, 37, 0.92) 0%, rgba(13, 17, 25, 0.96) 100%);
+  --card-solid: #111622;
+  --sub-bg: rgba(255, 255, 255, 0.04);
+  --border-subtle: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-highlight: rgba(255, 255, 255, 0.06);
+  --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 26px rgba(0, 0, 0, 0.38);
+
+  --text-primary: #f4f7fc;
+  --text-secondary: #b4bfd2;
+  --text-muted: #7b889e;
+  --text-dim: #505c70;
+
+  --bar-track: rgba(255, 255, 255, 0.09);
+  --bar-tick: rgba(8, 10, 15, 0.6);
+
+  --cyan: #38bdf8;
+  --cyan-soft: rgba(56, 189, 248, 0.16);
+  --cyan-border: rgba(56, 189, 248, 0.38);
+  --emerald: #2dd4a0;
+  --emerald-soft: rgba(45, 212, 160, 0.16);
+  --emerald-border: rgba(45, 212, 160, 0.42);
+  --amber: #f5a623;
+  --amber-soft: rgba(245, 166, 35, 0.17);
+  --amber-border: rgba(245, 166, 35, 0.42);
+  --coral: #f25c66;
+  --coral-soft: rgba(242, 92, 102, 0.17);
+  --coral-border: rgba(242, 92, 102, 0.44);
+  --violet: #a58bff;
+  --blue: #5b8cff;
+  --claude: #ea915e;
+
+  --btn-bg: rgba(255, 255, 255, 0.065);
+  --btn-hover: rgba(255, 255, 255, 0.13);
+  --btn-border: rgba(255, 255, 255, 0.15);
+
+  --font-num: "DIN Next LT Pro", "Bahnschrift", "Cascadia Mono", monospace;
+  --font-ui: "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", "Segoe UI Variable Display", sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", monospace;
+}
+
+/* Warm Cream / 米白高级哑光纸感浅色主题 (Braun / Leica Light Precision) */
+[data-theme="light"] {
+  --bg-canvas: #f2ede2;
+  --bg-stage-grad:
+    radial-gradient(900px 320px at 16% -10%, rgba(196, 164, 118, 0.14), transparent 72%),
+    radial-gradient(820px 300px at 85% 115%, rgba(120, 148, 178, 0.10), transparent 72%),
+    linear-gradient(180deg, #f5f0e6 0%, #ece5d8 100%);
+  --grid-line: rgba(45, 38, 28, 0.032);
+
+  --card-bg: linear-gradient(180deg, #fdfbf6 0%, #f8f4eb 100%);
+  --card-solid: #faf6ee;
+  --sub-bg: rgba(42, 35, 25, 0.048);
+  --border-subtle: rgba(42, 35, 25, 0.11);
+  --border-strong: rgba(42, 35, 25, 0.20);
+  --border-highlight: rgba(255, 255, 255, 0.9);
+  --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 8px 22px rgba(48, 39, 26, 0.075);
+
+  --text-primary: #1a1815;
+  --text-secondary: #4c463d;
+  --text-muted: #787063;
+  --text-dim: #9e9688;
+
+  --bar-track: rgba(42, 35, 25, 0.11);
+  --bar-tick: rgba(250, 246, 238, 0.85);
+
+  --cyan: #0369a1;
+  --cyan-soft: rgba(3, 105, 161, 0.12);
+  --cyan-border: rgba(3, 105, 161, 0.34);
+  --emerald: #0b875b;
+  --emerald-soft: rgba(11, 135, 91, 0.13);
+  --emerald-border: rgba(11, 135, 91, 0.36);
+  --amber: #c46809;
+  --amber-soft: rgba(196, 104, 9, 0.13);
+  --amber-border: rgba(196, 104, 9, 0.36);
+  --coral: #c92a3a;
+  --coral-soft: rgba(201, 42, 58, 0.13);
+  --coral-border: rgba(201, 42, 58, 0.38);
+  --violet: #6844e8;
+  --blue: #2556d6;
+  --claude: #c95b22;
+
+  --btn-bg: rgba(35, 29, 20, 0.065);
+  --btn-hover: rgba(35, 29, 20, 0.12);
+  --btn-border: rgba(35, 29, 20, 0.17);
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: geometricPrecision;
+  transition: background 0.25s ease, color 0.25s ease;
+}
+
+#viewport {
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-canvas);
+  overflow: hidden;
+}
+
+#stage {
+  position: relative;
+  width: 1920px;
+  height: 480px;
+  flex-shrink: 0;
+  transform-origin: center center;
+  background: var(--bg-stage-grad);
+  overflow: hidden;
+  transition: background 0.25s ease;
+}
+
+#stage::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 48px 48px;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.layer {
+  position: relative;
+  z-index: 1;
+}
+
+.num {
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.label-lg {
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  line-height: 1.1;
+}
+
+/* Precision card surface */
+.card {
+  position: relative;
+  background: var(--card-bg);
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  box-shadow: var(--card-shadow);
+  overflow: hidden;
+  transition: background 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
+}
+
+/* Status Pill (2× enlarged for 8.8" strip readability) */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 14px;
+  border-radius: 999px;
+  font-size: 19px;
+  font-weight: 600;
+  border: 1px solid var(--border-subtle);
+  background: var(--sub-bg);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  line-height: 1.15;
+}
+
+/* In-window clickable controls (Theme toggle / Demo / Refresh) */
+.ui-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--btn-border);
+  background: var(--btn-bg);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 18px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease, transform 0.1s ease;
+  white-space: nowrap;
+}
+
+.ui-btn:hover {
+  background: var(--btn-hover);
+}
+
+.ui-btn:active {
+  transform: scale(0.96);
+}
+
+.ui-btn.active {
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+  color: var(--amber);
+}
+
+.ui-btn.on {
+  background: var(--emerald-soft);
+  border-color: var(--emerald-border);
+  color: var(--emerald);
+}
+
+.ui-btn svg {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+.dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.dot.ok {
+  background: var(--emerald);
+  box-shadow: 0 0 8px rgba(45, 212, 160, 0.55);
+}
+
+.dot.cyan {
+  background: var(--cyan);
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.5);
+}
+
+.dot.warn {
+  background: var(--amber);
+  box-shadow: 0 0 8px rgba(245, 166, 35, 0.5);
+}
+
+.dot.alert {
+  background: var(--coral);
+  box-shadow: 0 0 8px rgba(242, 92, 102, 0.55);
+}
+
+.dot.pulse {
+  animation: pulseGlow 2.2s ease-in-out infinite;
+}
+
+@keyframes pulseGlow {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+
+/* Discreet anti-sleep micro pulse bar (prevents 15s static screen sleep on USB monitor) */
+.heartbeat-track {
+  position: relative;
+  width: 44px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--bar-track);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.heartbeat-runner {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 18px;
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, transparent, var(--cyan), transparent);
+  animation: sweepRunner 3.4s ease-in-out infinite;
+}
+
+@keyframes sweepRunner {
+  0% { transform: translateX(-18px); }
+  100% { transform: translateX(44px); }
+}

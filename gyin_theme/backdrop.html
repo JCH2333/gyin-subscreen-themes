@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    :root,
+    [data-theme="dark"] {
+      --bg-canvas:
+        radial-gradient(840px 310px at 18% -15%, rgba(56, 189, 248, 0.085), transparent 70%),
+        radial-gradient(760px 300px at 52% 118%, rgba(45, 212, 160, 0.065), transparent 70%),
+        radial-gradient(740px 280px at 88% -10%, rgba(165, 139, 255, 0.075), transparent 70%),
+        linear-gradient(180deg, #0B0E15 0%, #07090E 100%);
+      --grid-line: rgba(255, 255, 255, 0.02);
+      --header-line: rgba(255, 255, 255, 0.09);
+      --panel-bg: linear-gradient(180deg, rgba(20, 25, 37, 0.92) 0%, rgba(13, 17, 25, 0.96) 100%);
+      --panel-border: rgba(255, 255, 255, 0.09);
+      --panel-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 26px rgba(0, 0, 0, 0.38);
+      --box-bg: rgba(255, 255, 255, 0.035);
+      --box-border: rgba(255, 255, 255, 0.075);
+      --text-primary: #F4F7FC;
+      --text-secondary: #B4BFD2;
+      --text-muted: #7C89A0;
+      --cyan: #38BDF8;
+      --emerald: #2DD4A0;
+      --violet: #A58BFF;
+      --amber: #F5A623;
+      --ring-glow-cpu: rgba(56, 189, 248, 0.09);
+      --ring-glow-gpu: rgba(45, 212, 160, 0.09);
+      --ring-glow-ram: rgba(165, 139, 255, 0.10);
+    }
+
+    [data-theme="light"] {
+      --bg-canvas:
+        radial-gradient(900px 320px at 16% -10%, rgba(196, 164, 118, 0.15), transparent 72%),
+        radial-gradient(820px 300px at 85% 115%, rgba(120, 148, 178, 0.11), transparent 72%),
+        linear-gradient(180deg, #F5F0E6 0%, #ECE5D8 100%);
+      --grid-line: rgba(45, 38, 28, 0.032);
+      --header-line: rgba(42, 35, 25, 0.12);
+      --panel-bg: linear-gradient(180deg, #FDFBF6 0%, #F8F4EB 100%);
+      --panel-border: rgba(42, 35, 25, 0.11);
+      --panel-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 8px 22px rgba(48, 39, 26, 0.075);
+      --box-bg: rgba(42, 35, 25, 0.042);
+      --box-border: rgba(42, 35, 25, 0.09);
+      --text-primary: #1A1815;
+      --text-secondary: #4C463D;
+      --text-muted: #787063;
+      --cyan: #0369A1;
+      --emerald: #0B875B;
+      --violet: #6844E8;
+      --amber: #C46809;
+      --ring-glow-cpu: rgba(3, 105, 161, 0.08);
+      --ring-glow-gpu: rgba(11, 135, 91, 0.08);
+      --ring-glow-ram: rgba(104, 68, 232, 0.08);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 1920px;
+      height: 480px;
+      overflow: hidden;
+      font-family: "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", sans-serif;
+      color: var(--text-primary);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .canvas {
+      position: relative;
+      width: 1920px;
+      height: 480px;
+      background: var(--bg-canvas);
+    }
+
+    .canvas::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background-image:
+        linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+      background-size: 48px 48px;
+    }
+
+    /* Top Header (y=0..60) */
+    .header-line {
+      position: absolute;
+      left: 22px;
+      right: 22px;
+      top: 60px;
+      height: 1px;
+      background: var(--header-line);
+    }
+
+    .brand {
+      position: absolute;
+      left: 24px;
+      top: 14px;
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      font-size: 25px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: var(--text-primary);
+    }
+
+    .brand-dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      background: var(--cyan);
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.55);
+    }
+
+    .top-lbl {
+      position: absolute;
+      top: 18px;
+      font-size: 20px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    /* Precision Panel Cards (y=74..462, height=388) */
+    .panel {
+      position: absolute;
+      top: 74px;
+      height: 388px;
+      border-radius: 16px;
+      background: var(--panel-bg);
+      border: 1px solid var(--panel-border);
+      box-shadow: var(--panel-shadow);
+    }
+
+    .panel-accent {
+      position: absolute;
+      top: 0;
+      left: 22px;
+      right: 22px;
+      height: 3px;
+      border-radius: 0 0 3px 3px;
+    }
+
+    .panel-title {
+      position: absolute;
+      top: 18px;
+      left: 22px;
+      font-size: 28px;
+      font-weight: 700;
+      color: var(--text-primary);
+      line-height: 1;
+    }
+
+    .panel-tag {
+      position: absolute;
+      top: 22px;
+      right: 22px;
+      font-family: "DIN Next LT Pro", "Bahnschrift", sans-serif;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--text-muted);
+    }
+
+    .metric-box {
+      position: absolute;
+      border-radius: 12px;
+      background: var(--box-bg);
+      border: 1px solid var(--box-border);
+    }
+
+    .lbl {
+      position: absolute;
+      font-size: 20px;
+      font-weight: 600;
+      color: var(--text-muted);
+      line-height: 1.1;
+    }
+
+    .ring-lbl {
+      position: absolute;
+      font-size: 20px;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="canvas">
+    <!-- Top Header -->
+    <div class="brand">
+      <span class="brand-dot"></span>
+      硬件监控
+    </div>
+    <div class="top-lbl" style="left: 220px;">已运行</div>
+    <div class="top-lbl" style="left: 510px;">音量</div>
+    <div class="top-lbl" style="left: 710px;">内网</div>
+    <div class="header-line"></div>
+
+    <!-- ==================== CARD 1: 处理器 CPU (x=22, w=430) ==================== -->
+    <section class="panel" style="left: 22px; width: 430px;">
+      <div class="panel-accent" style="background: linear-gradient(90deg, transparent, var(--cyan), transparent);"></div>
+      <div class="panel-title">处理器</div>
+      <div class="panel-tag">CPU</div>
+
+      <!-- Ring well at card-local (20, 68, 172x172) => canvas (42, 142) -->
+      <div style="position:absolute;left:20px;top:68px;width:172px;height:172px;border-radius:50%;background:radial-gradient(circle, var(--ring-glow-cpu) 0%, transparent 72%);"></div>
+      <div class="ring-lbl" style="left: 20px; top: 244px; width: 172px;">占用率 %</div>
+
+      <!-- Right KPI boxes -->
+      <div class="metric-box" style="left: 208px; top: 68px; width: 200px; height: 92px;">
+        <div class="lbl" style="left: 14px; top: 10px;">实时主频</div>
+      </div>
+      <div class="metric-box" style="left: 208px; top: 172px; width: 200px; height: 92px;">
+        <div class="lbl" style="left: 14px; top: 10px;">系统进程</div>
+      </div>
+
+      <!-- MiniBars history well -->
+      <div class="metric-box" style="left: 22px; top: 284px; width: 386px; height: 84px;">
+        <div class="lbl" style="left: 14px; top: 8px; font-size: 18px;">负载趋势</div>
+      </div>
+    </section>
+
+    <!-- ==================== CARD 2: 显卡 GPU (x=468, w=536) ==================== -->
+    <section class="panel" style="left: 468px; width: 536px;">
+      <div class="panel-accent" style="background: linear-gradient(90deg, transparent, var(--emerald), transparent);"></div>
+      <div class="panel-title">显卡</div>
+      <div class="panel-tag">GPU</div>
+
+      <!-- Ring well at card-local (20, 68, 172x172) => canvas (488, 142) -->
+      <div style="position:absolute;left:20px;top:68px;width:172px;height:172px;border-radius:50%;background:radial-gradient(circle, var(--ring-glow-gpu) 0%, transparent 72%);"></div>
+      <div class="ring-lbl" style="left: 20px; top: 244px; width: 172px;">核心占用 %</div>
+
+      <!-- Right 2x2 KPI boxes -->
+      <div class="metric-box" style="left: 208px; top: 68px; width: 148px; height: 92px;">
+        <div class="lbl" style="left: 14px; top: 10px;">核心温度</div>
+      </div>
+      <div class="metric-box" style="left: 368px; top: 68px; width: 148px; height: 92px;">
+        <div class="lbl" style="left: 14px; top: 10px;">显存温度</div>
+      </div>
+      <div class="metric-box" style="left: 208px; top: 172px; width: 148px; height: 92px;">
+        <div class="lbl" style="left: 14px; top: 10px;">风扇转速</div>
+      </div>
+      <div class="metric-box" style="left: 368px; top: 172px; width: 148px; height: 92px;">
+        <div class="lbl" style="left: 14px; top: 10px;">显存已用</div>
+      </div>
+
+      <!-- Bottom 2 KPI boxes -->
+      <div class="metric-box" style="left: 22px; top: 284px; width: 240px; height: 84px;">
+        <div class="lbl" style="left: 14px; top: 10px;">核心频率</div>
+      </div>
+      <div class="metric-box" style="left: 276px; top: 284px; width: 240px; height: 84px;">
+        <div class="lbl" style="left: 14px; top: 10px;">显卡功耗</div>
+      </div>
+    </section>
+
+    <!-- ==================== CARD 3: 内存 RAM (x=1020, w=424) ==================== -->
+    <section class="panel" style="left: 1020px; width: 424px;">
+      <div class="panel-accent" style="background: linear-gradient(90deg, transparent, var(--violet), transparent);"></div>
+      <div class="panel-title">内存</div>
+      <div class="panel-tag">RAM</div>
+
+      <!-- Ring well at card-local (20, 68, 172x172) => canvas (1040, 142) -->
+      <div style="position:absolute;left:20px;top:68px;width:172px;height:172px;border-radius:50%;background:radial-gradient(circle, var(--ring-glow-ram) 0%, transparent 72%);"></div>
+      <div class="ring-lbl" style="left: 20px; top: 244px; width: 172px;">内存占用 %</div>
+
+      <!-- Right KPI boxes -->
+      <div class="metric-box" style="left: 208px; top: 68px; width: 194px; height: 92px;">
+        <div class="lbl" style="left: 14px; top: 10px;">已用内存</div>
+      </div>
+      <div class="metric-box" style="left: 208px; top: 172px; width: 194px; height: 92px;">
+        <div class="lbl" style="left: 14px; top: 10px;">可用内存</div>
+      </div>
+
+      <!-- Sparkline trend well -->
+      <div class="metric-box" style="left: 22px; top: 284px; width: 380px; height: 84px;">
+        <div class="lbl" style="left: 14px; top: 8px; font-size: 18px;">内存趋势</div>
+      </div>
+    </section>
+
+    <!-- ==================== CARD 4: 硬盘与网络 (x=1460, w=438) ==================== -->
+    <section class="panel" style="left: 1460px; width: 438px;">
+      <div class="panel-accent" style="background: linear-gradient(90deg, transparent, var(--amber), transparent);"></div>
+      <div class="panel-title">硬盘与网络</div>
+      <div class="panel-tag">I/O</div>
+
+      <!-- 3 Drive Bars -->
+      <div class="lbl" style="left: 22px; top: 66px; color: var(--text-secondary);">C盘</div>
+      <div class="lbl" style="left: 22px; top: 122px; color: var(--text-secondary);">F盘</div>
+      <div class="lbl" style="left: 22px; top: 178px; color: var(--text-secondary);">G盘</div>
+
+      <!-- NVMe temps -->
+      <div class="metric-box" style="left: 22px; top: 230px; width: 190px; height: 50px;">
+        <div class="lbl" style="left: 12px; top: 14px; font-size: 18px;">固态0</div>
+      </div>
+      <div class="metric-box" style="left: 226px; top: 230px; width: 190px; height: 50px;">
+        <div class="lbl" style="left: 12px; top: 14px; font-size: 18px;">固态1</div>
+      </div>
+
+      <!-- Network Down / Up -->
+      <div class="metric-box" style="left: 22px; top: 294px; width: 190px; height: 74px;">
+        <div class="lbl" style="left: 12px; top: 8px; font-size: 18px; color: var(--cyan);">▼ 下载</div>
+      </div>
+      <div class="metric-box" style="left: 226px; top: 294px; width: 190px; height: 74px;">
+        <div class="lbl" style="left: 12px; top: 8px; font-size: 18px; color: var(--emerald);">▲ 上传</div>
+      </div>
+    </section>
+  </div>
+</body>
+</html>

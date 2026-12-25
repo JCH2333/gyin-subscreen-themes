@@ -1,0 +1,15 @@
+# Personal local config overrides (never commit secrets or local paths)
+config.local.json
+
+# Python bytecode & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Release build artifacts & temporary previews
+dist/
+gyin_theme/_sim_*.html
+gyin_theme/backdrop_*.png
+gyin_theme/*.preview.png
+预览图-*.png

@@ -1,0 +1,796 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1920, initial-scale=1.0" />
+  <title>模拟飞行副屏 — 1920×480</title>
+  <link rel="stylesheet" href="/common.css" />
+  <style>
+    #stage.flight-stage {
+      display: grid;
+      grid-template-rows: 62px 1fr;
+      padding: 0 22px 14px;
+    }
+
+    /* Top Command Rail (62px, bold readable Chinese) */
+    .top-rail {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-subtle);
+      gap: 16px;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .brand-mark {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: var(--text-primary);
+    }
+
+    .brand-mark svg {
+      width: 24px;
+      height: 24px;
+      color: var(--cyan);
+    }
+
+    .link-pills {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .center-ident {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      min-width: 0;
+    }
+
+    .aircraft-tag {
+      font-size: 22px;
+      color: var(--text-secondary);
+      font-weight: 600;
+      max-width: 390px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .phase-pill {
+      padding: 4px 16px;
+      border-radius: 8px;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      background: var(--cyan-soft);
+      color: var(--cyan);
+      border: 1px solid var(--cyan-border);
+      white-space: nowrap;
+    }
+
+    .phase-pill.standby {
+      background: var(--sub-bg);
+      color: var(--text-secondary);
+      border-color: var(--border-subtle);
+    }
+
+    .phase-pill.climb, .phase-pill.takeoff {
+      background: var(--emerald-soft);
+      color: var(--emerald);
+      border-color: var(--emerald-border);
+    }
+
+    .phase-pill.descent, .phase-pill.approach {
+      background: var(--amber-soft);
+      color: var(--amber);
+      border-color: var(--amber-border);
+    }
+
+    .right-controls {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .zulu-clock {
+      font-size: 32px;
+      font-weight: 700;
+      color: var(--text-primary);
+      letter-spacing: 0.03em;
+      line-height: 1;
+    }
+
+    .zulu-clock span {
+      font-size: 18px;
+      color: var(--cyan);
+      margin-left: 3px;
+    }
+
+    /* Main 3-Zone Panoramic Deck (404px high) */
+    .deck-grid {
+      display: grid;
+      grid-template-columns: 646px 792px 410px;
+      gap: 14px;
+      padding-top: 14px;
+      height: 100%;
+    }
+
+    /* ---------------- ZONE A: 航程与航班 ---------------- */
+    .route-card {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 18px 24px 16px;
+    }
+
+    .route-card::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 24px;
+      right: 24px;
+      height: 3px;
+      background: linear-gradient(90deg, transparent, var(--cyan), transparent);
+      opacity: 0.75;
+    }
+
+    .route-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .callsign-wrap {
+      display: flex;
+      align-items: baseline;
+      gap: 14px;
+    }
+
+    .callsign {
+      font-size: 46px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      line-height: 1;
+      color: var(--text-primary);
+    }
+
+    .reg-tag {
+      font-size: 22px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .crz-chip {
+      padding: 4px 12px;
+      border-radius: 8px;
+      background: var(--sub-bg);
+      border: 1px solid var(--border-subtle);
+      font-size: 20px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    /* 起降机场 + 弧线进度 */
+    .airports-row {
+      display: grid;
+      grid-template-columns: 162px 1fr 162px;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .airport-block.arr { text-align: right; }
+
+    .icao-code {
+      font-size: 66px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      line-height: 0.96;
+      color: var(--text-primary);
+    }
+
+    .airport-name {
+      margin-top: 6px;
+      font-size: 20px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .track-stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .track-svg {
+      width: 100%;
+      height: 82px;
+      overflow: visible;
+    }
+
+    .progress-pct {
+      margin-top: -10px;
+      font-size: 38px;
+      font-weight: 700;
+      color: var(--cyan);
+      line-height: 1;
+    }
+
+    .route-metrics {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1.15fr;
+      gap: 10px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    .rm-item {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .rm-item.right { text-align: right; }
+
+    .rm-val {
+      font-size: 36px;
+      font-weight: 700;
+      color: var(--text-primary);
+      line-height: 1;
+    }
+
+    .rm-val small {
+      font-family: var(--font-ui);
+      font-size: 19px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-left: 4px;
+    }
+
+    /* 待命态覆盖层（未开游戏） */
+    .standby-overlay {
+      display: none;
+      position: absolute;
+      inset: 0;
+      padding: 22px 26px;
+      background: var(--card-solid);
+      flex-direction: column;
+      justify-content: space-between;
+      z-index: 4;
+    }
+
+    .standby-overlay.visible { display: flex; }
+
+    .standby-clock-big {
+      font-size: 98px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      line-height: 0.98;
+      color: var(--text-primary);
+      margin-top: 10px;
+    }
+
+    .standby-clock-big span {
+      font-size: 30px;
+      color: var(--cyan);
+      margin-left: 8px;
+    }
+
+    .standby-sub {
+      margin-top: 10px;
+      font-size: 22px;
+      color: var(--text-secondary);
+      line-height: 1.4;
+    }
+
+    .standby-sources {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    .ss-box {
+      background: var(--sub-bg);
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+
+    .ss-val {
+      margin-top: 4px;
+      font-size: 21px;
+      font-weight: 700;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* ---------------- ZONE B: 2×2 超大核心飞行遥测 ---------------- */
+    .kinematics-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      grid-template-rows: 1fr 1fr;
+      gap: 14px;
+    }
+
+    .inst-card {
+      padding: 14px 20px 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .inst-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .inst-badge {
+      font-size: 22px;
+      font-weight: 700;
+      color: var(--cyan);
+    }
+
+    .inst-main {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+    }
+
+    .inst-big {
+      font-size: 76px;
+      font-weight: 700;
+      line-height: 0.94;
+      letter-spacing: 0.01em;
+      color: var(--text-primary);
+    }
+
+    .inst-unit {
+      font-size: 22px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .inst-foot {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .sub-pair {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      font-size: 21px;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+
+    .sub-pair b {
+      font-family: var(--font-num);
+      font-size: 32px;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .alt-spark {
+      width: 100%;
+      height: 36px;
+    }
+
+    /* 升降速度居中条 */
+    .vs-track {
+      position: relative;
+      height: 14px;
+      border-radius: 99px;
+      background: var(--bar-track);
+      overflow: hidden;
+    }
+
+    .vs-center-tick {
+      position: absolute;
+      left: 50%;
+      top: 0;
+      bottom: 0;
+      width: 3px;
+      background: var(--text-muted);
+      transform: translateX(-50%);
+      z-index: 2;
+    }
+
+    .vs-fill {
+      position: absolute;
+      top: 1px;
+      bottom: 1px;
+      border-radius: 99px;
+      background: var(--cyan);
+      transition: left 0.35s ease, width 0.35s ease, background 0.3s ease;
+    }
+
+    /* 航向与风速 */
+    .hdg-body {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .compass-ring {
+      width: 96px;
+      height: 96px;
+      flex-shrink: 0;
+    }
+
+    .wind-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 12px;
+      border-radius: 8px;
+      background: var(--sub-bg);
+      border: 1px solid var(--border-subtle);
+      font-size: 22px;
+      font-weight: 700;
+      color: var(--text-primary);
+      margin-top: 4px;
+    }
+
+    /* ---------------- ZONE C: 燃油与形态 ---------------- */
+    .sys-stack {
+      display: grid;
+      grid-template-rows: 136px 1fr;
+      gap: 14px;
+    }
+
+    .sys-card {
+      padding: 15px 20px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .fuel-kg {
+      font-size: 52px;
+      font-weight: 700;
+      line-height: 0.96;
+      color: var(--text-primary);
+    }
+
+    .fuel-kg small {
+      font-family: var(--font-ui);
+      font-size: 22px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-left: 5px;
+    }
+
+    .fuel-pct {
+      font-size: 30px;
+      font-weight: 700;
+      color: var(--emerald);
+    }
+
+    .seg-bar {
+      height: 13px;
+      border-radius: 99px;
+      background: var(--bar-track);
+      overflow: hidden;
+    }
+
+    .seg-fill {
+      height: 100%;
+      border-radius: 99px;
+      background: linear-gradient(90deg, var(--emerald) 0%, var(--cyan) 100%);
+      transition: width 0.5s ease;
+    }
+
+    /* 2×2 大字航空形态网格 */
+    .cfg-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      grid-template-rows: 1fr 1fr;
+      gap: 10px;
+      flex: 1;
+      margin-top: 10px;
+    }
+
+    .cfg-cell {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 4px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: var(--sub-bg);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .cfg-cell.active {
+      background: var(--emerald-soft);
+      border-color: var(--emerald-border);
+    }
+
+    .cfg-cell.warn {
+      background: var(--amber-soft);
+      border-color: var(--amber-border);
+    }
+
+    .cfg-k {
+      font-size: 19px;
+      font-weight: 600;
+      color: var(--text-muted);
+      line-height: 1;
+    }
+
+    .cfg-v {
+      font-family: var(--font-num);
+      font-size: 34px;
+      font-weight: 700;
+      color: var(--text-primary);
+      line-height: 1.05;
+    }
+
+    .cfg-cell.active .cfg-v { color: var(--emerald); }
+    .cfg-cell.warn .cfg-v { color: var(--amber); }
+
+    /* Light-mode SVG stroke overrides */
+    [data-theme="light"] #arc-bg { stroke: rgba(42, 35, 25, 0.22); }
+    [data-theme="light"] #plane-marker path { fill: #1A1815; }
+    [data-theme="light"] .compass-outer { stroke: rgba(42, 35, 25, 0.22); fill: rgba(42, 35, 25, 0.03); }
+    [data-theme="light"] .compass-plane { fill: #1A1815; }
+  </style>
+</head>
+<body>
+  <div id="viewport">
+    <div id="stage" class="flight-stage">
+      <!-- Top Bar -->
+      <header class="top-rail layer">
+        <div class="brand-group">
+          <div class="brand-mark">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <path d="M12 2L14.5 9.5L22 12L14.5 13.5L12 22L9.5 13.5L2 12L9.5 9.5L12 2Z" />
+            </svg>
+            模拟飞行
+          </div>
+          <div class="link-pills">
+            <div class="pill"><span class="dot" id="dot-sim"></span><span id="txt-sim">SimConnect</span></div>
+            <div class="pill"><span class="dot" id="dot-vol"></span><span id="txt-vol">Volanta</span></div>
+          </div>
+        </div>
+
+        <div class="center-ident">
+          <span class="aircraft-tag" id="aircraft-title">等待模拟器启动</span>
+          <span class="phase-pill standby" id="phase-pill">待命</span>
+        </div>
+
+        <div class="right-controls">
+          <button class="ui-btn" id="btn-autostart" title="开关开机自动启动">自启</button>
+          <button class="ui-btn" id="btn-demo" title="切换演示数据 (D)">演示</button>
+          <button class="ui-btn" id="btn-theme" title="切换米白/暗黑背景 (C)"></button>
+          <div class="heartbeat-track"><div class="heartbeat-runner"></div></div>
+          <div class="zulu-clock num"><span id="utc-clock" style="font-size:32px;color:var(--text-primary);margin:0;">--:--:--</span><span>UTC</span></div>
+        </div>
+      </header>
+
+      <!-- Main 3-Zone Deck -->
+      <main class="deck-grid layer">
+        <!-- ZONE A: 航班与航程进度 -->
+        <section class="card route-card">
+          <div class="route-top">
+            <div class="callsign-wrap">
+              <div class="callsign num" id="callsign">待命</div>
+              <div class="reg-tag num" id="reg-tag"></div>
+            </div>
+            <span class="crz-chip num" id="cruise-chip">巡航 ---</span>
+          </div>
+
+          <div class="airports-row">
+            <div class="airport-block dep">
+              <div class="icao-code num" id="dep-icao">----</div>
+              <div class="airport-name" id="dep-name">起飞机场</div>
+            </div>
+
+            <div class="track-stage">
+              <svg class="track-svg" viewBox="0 0 280 82">
+                <defs>
+                  <linearGradient id="flightGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stop-color="var(--emerald)" />
+                    <stop offset="100%" stop-color="var(--cyan)" />
+                  </linearGradient>
+                </defs>
+                <path id="arc-bg" d="M 14 64 Q 140 4 266 64" fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="3.5" stroke-dasharray="6 6" stroke-linecap="round" />
+                <path id="arc-prog" d="M 14 64 Q 140 4 266 64" fill="none" stroke="url(#flightGrad)" stroke-width="5" stroke-linecap="round" />
+                <circle cx="14" cy="64" r="5.5" fill="var(--card-solid)" stroke="var(--emerald)" stroke-width="2.8" />
+                <circle cx="266" cy="64" r="5.5" fill="var(--card-solid)" stroke="var(--text-muted)" stroke-width="2.8" />
+                <g id="plane-marker" transform="translate(140, 34)">
+                  <path d="M12 0 L-5 -8 L-2 0 L-5 8 Z" fill="#F4F7FC" />
+                </g>
+              </svg>
+              <div class="progress-pct num" id="progress-pct">--%</div>
+            </div>
+
+            <div class="airport-block arr">
+              <div class="icao-code num" id="arr-icao">----</div>
+              <div class="airport-name" id="arr-name">目的机场</div>
+            </div>
+          </div>
+
+          <div class="route-metrics">
+            <div class="rm-item">
+              <div class="label-lg">已飞航程</div>
+              <div class="rm-val num" id="dist-flown">--<small>海里</small></div>
+            </div>
+            <div class="rm-item">
+              <div class="label-lg">剩余航程</div>
+              <div class="rm-val num" id="dist-rem">--<small>海里</small></div>
+            </div>
+            <div class="rm-item right">
+              <div class="label-lg">预计剩余 / 到达</div>
+              <div class="rm-val num" id="ete-eta">--:--<small>--:--Z</small></div>
+            </div>
+          </div>
+
+          <!-- 待命画面 -->
+          <div class="standby-overlay" id="standby-overlay">
+            <div>
+              <div class="label-lg" style="color:var(--cyan);">飞行副屏待命 · 自动监听 SimConnect</div>
+              <div class="standby-clock-big num"><span id="sb-utc" style="font-size:98px;color:var(--text-primary);margin:0;">--:--:--</span><span>UTC</span></div>
+              <div class="standby-sub">进入 MSFS 驾驶舱后自动显示航班与遥测，点右上角「演示」可预览。</div>
+            </div>
+            <div class="standby-sources">
+              <div class="ss-box">
+                <div class="label-lg" style="font-size:18px;">SimConnect</div>
+                <div class="ss-val" id="sb-sim">未运行</div>
+              </div>
+              <div class="ss-box">
+                <div class="label-lg" style="font-size:18px;">Volanta</div>
+                <div class="ss-val" id="sb-vol">等待刷新</div>
+              </div>
+              <div class="ss-box">
+                <div class="label-lg" style="font-size:18px;">航路计划</div>
+                <div class="ss-val" id="sb-plan">自动检测</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ZONE B: 2×2 超大字核心遥测 -->
+        <section class="kinematics-grid">
+          <!-- 高度 -->
+          <div class="card inst-card">
+            <div class="inst-head">
+              <span class="label-lg">飞行高度</span>
+              <span class="inst-badge num" id="fl-badge">FL---</span>
+            </div>
+            <div class="inst-main">
+              <span class="inst-big num" id="alt-val">-----</span>
+              <span class="inst-unit">英尺</span>
+            </div>
+            <svg class="alt-spark" viewBox="0 0 340 36" preserveAspectRatio="none">
+              <defs>
+                <linearGradient id="altFill" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="var(--cyan)" stop-opacity="0.28" />
+                  <stop offset="100%" stop-color="var(--cyan)" stop-opacity="0" />
+                </linearGradient>
+              </defs>
+              <path id="alt-area" d="" fill="url(#altFill)" />
+              <polyline id="alt-line" points="" fill="none" stroke="var(--cyan)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </div>
+
+          <!-- 垂直速度 -->
+          <div class="card inst-card">
+            <div class="inst-head">
+              <span class="label-lg">垂直速度</span>
+              <span class="inst-badge num" id="ap-alt-badge">目标 -----</span>
+            </div>
+            <div class="inst-main">
+              <span class="inst-big num" id="vs-val">+0</span>
+              <span class="inst-unit">尺/分</span>
+            </div>
+            <div class="vs-track">
+              <div class="vs-center-tick"></div>
+              <div class="vs-fill" id="vs-fill" style="left:50%;width:0%;"></div>
+            </div>
+          </div>
+
+          <!-- 空速 / 地速 -->
+          <div class="card inst-card">
+            <div class="inst-head">
+              <span class="label-lg">指示空速</span>
+              <span class="inst-badge num" id="mach-badge">马赫 ---</span>
+            </div>
+            <div class="inst-main">
+              <span class="inst-big num" id="ias-val">---</span>
+              <span class="inst-unit">节</span>
+            </div>
+            <div class="inst-foot">
+              <div class="sub-pair"><span>地速</span><b id="gs-val">---</b><span>节</span></div>
+              <div class="sub-pair"><span>气温</span><b id="oat-val">--°</b></div>
+            </div>
+          </div>
+
+          <!-- 航向与风速 -->
+          <div class="card inst-card">
+            <div class="inst-head">
+              <span class="label-lg">磁航向 / 风速</span>
+              <span class="inst-badge num" id="trk-badge">航迹 ---°</span>
+            </div>
+            <div class="hdg-body">
+              <div>
+                <div class="inst-main">
+                  <span class="inst-big num" id="hdg-val">---</span>
+                  <span class="inst-unit">°</span>
+                </div>
+                <div class="wind-pill num">
+                  <svg id="wind-arrow" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--cyan)" stroke-width="2.6" style="transition:transform 0.4s ease;">
+                    <path d="M12 19V5M12 5l-5 5M12 5l5 5" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span id="wind-val">---° / --节</span>
+                </div>
+              </div>
+              <svg class="compass-ring" viewBox="0 0 100 100">
+                <circle class="compass-outer" cx="50" cy="50" r="44" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.16)" stroke-width="2" />
+                <g id="compass-rose" transform="rotate(0 50 50)" style="transition:transform 0.4s ease;">
+                  <line x1="50" y1="6" x2="50" y2="15" stroke="var(--cyan)" stroke-width="2.6" />
+                  <text x="50" y="28" text-anchor="middle" fill="var(--cyan)" font-size="13" font-weight="700" font-family="HarmonyOS Sans SC, sans-serif">北</text>
+                  <text x="80" y="55" text-anchor="middle" fill="var(--text-muted)" font-size="11" font-weight="700" font-family="HarmonyOS Sans SC, sans-serif">东</text>
+                  <text x="50" y="84" text-anchor="middle" fill="var(--text-muted)" font-size="11" font-weight="700" font-family="HarmonyOS Sans SC, sans-serif">南</text>
+                  <text x="20" y="55" text-anchor="middle" fill="var(--text-muted)" font-size="11" font-weight="700" font-family="HarmonyOS Sans SC, sans-serif">西</text>
+                </g>
+                <polygon points="50,2 45,10 55,10" fill="var(--cyan)" />
+                <path class="compass-plane" d="M50 37 L53 50 L63 54 L63 57 L53 55.5 L52 63 L57 65 L57 67 L50 65.5 L43 67 L43 65 L48 63 L47 55.5 L37 57 L37 54 L47 50 Z" fill="rgba(244,247,252,0.88)" />
+              </svg>
+            </div>
+          </div>
+        </section>
+
+        <!-- ZONE C: 燃油与飞机形态 -->
+        <section class="sys-stack">
+          <div class="card sys-card">
+            <div class="inst-head">
+              <span class="label-lg">剩余燃油</span>
+              <span class="fuel-pct num" id="fuel-pct">--%</span>
+            </div>
+            <div class="fuel-kg num" id="fuel-kg">----<small>公斤</small></div>
+            <div class="seg-bar">
+              <div class="seg-fill" id="fuel-bar" style="width:0%;"></div>
+            </div>
+          </div>
+
+          <div class="card sys-card">
+            <div class="label-lg">飞机形态与海压</div>
+            <div class="cfg-grid">
+              <div class="cfg-cell" id="cfg-ap"><span class="cfg-k">自动驾驶</span><span class="cfg-v" id="val-ap">关闭</span></div>
+              <div class="cfg-cell" id="cfg-gear"><span class="cfg-k">起落架</span><span class="cfg-v" id="val-gear">--</span></div>
+              <div class="cfg-cell" id="cfg-flaps"><span class="cfg-k">襟翼</span><span class="cfg-v" id="val-flaps">--</span></div>
+              <div class="cfg-cell" id="cfg-qnh"><span class="cfg-k">修正海压</span><span class="cfg-v" id="val-qnh">1013</span></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+  <script src="/flight.js"></script>
+</body>
+</html>

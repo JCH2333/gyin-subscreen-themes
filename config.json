@@ -1,0 +1,26 @@
+{
+  "target_display": {
+    "width": 1920,
+    "height": 480,
+    "prefer_non_primary": true
+  },
+  "flight": {
+    "simbrief_username": "",
+    "volanta_auth_path": "%APPDATA%\\Orbx\\Volanta\\Configuration\\.auth",
+    "poll_hz": 2,
+    "simconnect_retry_sec": 4,
+    "volanta_poll_sec": 15,
+    "simbrief_poll_sec": 90,
+    "pln_paths": [
+      "%APPDATA%\\Microsoft Flight Simulator 2024\\CUSTOMFLIGHT.PLN",
+      "%APPDATA%\\Microsoft Flight Simulator\\CUSTOMFLIGHT.PLN"
+    ]
+  },
+  "ai": {
+    "quotacard_config_path": "",
+    "quota_poll_sec": 30,
+    "status_poll_sec": 2,
+    "active_window_sec": 25,
+    "recent_window_sec": 240
+  }
+}

@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1920, initial-scale=1.0" />
+  <title>AI 工作台副屏 — 1920×480</title>
+  <link rel="stylesheet" href="/common.css" />
+  <style>
+    #stage.ai-stage {
+      display: grid;
+      grid-template-rows: 62px 1fr;
+      padding: 0 22px 14px;
+    }
+
+    /* Top Command Bar (62px, bold Chinese) */
+    .top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-subtle);
+      gap: 14px;
+    }
+
+    .brand-left {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .brand-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: var(--text-primary);
+    }
+
+    .brand-bars {
+      display: inline-flex;
+      align-items: flex-end;
+      gap: 3px;
+      height: 20px;
+    }
+
+    .brand-bars i {
+      display: block;
+      width: 4px;
+      border-radius: 2px;
+      background: var(--violet);
+    }
+
+    .brand-bars i:nth-child(1) { height: 10px; opacity: 0.7; }
+    .brand-bars i:nth-child(2) { height: 20px; background: var(--cyan); }
+    .brand-bars i:nth-child(3) { height: 14px; opacity: 0.88; }
+
+    .fleet-summary {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .top-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .clock-now {
+      font-size: 34px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      color: var(--text-primary);
+      line-height: 1;
+    }
+
+    /* 4-Column Agent Fleet Grid (404px height) */
+    .fleet-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 16px;
+      padding-top: 14px;
+      height: 100%;
+    }
+
+    .agent-card {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 18px 22px 16px;
+      transition: border-color 0.3s ease, box-shadow 0.3s ease, background 0.25s ease;
+    }
+
+    .agent-card .top-edge {
+      position: absolute;
+      top: 0;
+      left: 22px;
+      right: 22px;
+      height: 3px;
+      border-radius: 0 0 3px 3px;
+      opacity: 0.55;
+    }
+
+    .agent-card.state-working {
+      border-color: var(--emerald-border);
+      box-shadow: var(--card-shadow), 0 0 24px rgba(45, 212, 160, 0.12);
+    }
+
+    .agent-card.state-working .top-edge { opacity: 1; }
+    .agent-card.state-offline { opacity: 0.80; }
+
+    /* Card Header */
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .agent-id-wrap {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .logo-well {
+      width: 48px;
+      height: 48px;
+      border-radius: 13px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--sub-bg);
+      border: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+
+    .logo-well svg {
+      width: 28px;
+      height: 28px;
+    }
+
+    .name-col { min-width: 0; }
+
+    .agent-name {
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      line-height: 1.02;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .agent-plan {
+      margin-top: 3px;
+      font-size: 18px;
+      font-weight: 500;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 19px;
+      font-weight: 700;
+      border: 1px solid var(--border-subtle);
+      background: var(--sub-bg);
+      color: var(--text-secondary);
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .status-badge.working {
+      background: var(--emerald-soft);
+      border-color: var(--emerald-border);
+      color: var(--emerald);
+    }
+
+    .status-badge.recent {
+      background: var(--cyan-soft);
+      border-color: var(--cyan-border);
+      color: var(--cyan);
+    }
+
+    .status-badge.offline {
+      color: var(--text-muted);
+    }
+
+    /* Hero Percentage + Equalizer Row */
+    .hero-row {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      margin: 4px 0 2px;
+    }
+
+    .hero-left {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+    }
+
+    .hero-pct {
+      font-size: 70px;
+      font-weight: 700;
+      line-height: 0.92;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+    }
+
+    .hero-pct small {
+      font-size: 32px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-left: 2px;
+    }
+
+    .hero-caption {
+      font-size: 21px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .eq-bars {
+      display: flex;
+      align-items: flex-end;
+      gap: 4px;
+      height: 30px;
+      padding-bottom: 6px;
+      flex-shrink: 0;
+    }
+
+    .eq-bars span {
+      width: 5px;
+      height: 6px;
+      border-radius: 3px;
+      background: var(--bar-track);
+    }
+
+    .eq-bars.working span {
+      background: var(--emerald);
+      animation: eqBounce 1.1s ease-in-out infinite;
+    }
+
+    .eq-bars.working span:nth-child(1) { animation-delay: 0.0s; }
+    .eq-bars.working span:nth-child(2) { animation-delay: 0.18s; }
+    .eq-bars.working span:nth-child(3) { animation-delay: 0.36s; }
+    .eq-bars.working span:nth-child(4) { animation-delay: 0.12s; }
+
+    .eq-bars.recent span {
+      background: var(--cyan);
+      opacity: 0.65;
+      height: 11px;
+    }
+
+    @keyframes eqBounce {
+      0%, 100% { height: 7px; opacity: 0.55; }
+      50% { height: 28px; opacity: 1; }
+    }
+
+    /* Windows Bars (Large 2x Chinese labels & thick 12px bars) */
+    .windows-col {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .win-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .win-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .win-left {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+    }
+
+    .win-tag {
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--text-secondary);
+    }
+
+    .win-pct {
+      font-size: 30px;
+      font-weight: 700;
+      line-height: 1;
+      color: var(--text-primary);
+    }
+
+    .win-reset {
+      font-size: 19px;
+      font-weight: 600;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .win-bar {
+      position: relative;
+      height: 12px;
+      border-radius: 99px;
+      background: var(--bar-track);
+      overflow: hidden;
+    }
+
+    .win-bar::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background-image: linear-gradient(
+        to right,
+        transparent 24.5%, var(--bar-tick) 24.5%, var(--bar-tick) 25.5%, transparent 25.5%,
+        transparent 49.5%, var(--bar-tick) 49.5%, var(--bar-tick) 50.5%, transparent 50.5%,
+        transparent 74.5%, var(--bar-tick) 74.5%, var(--bar-tick) 75.5%, transparent 75.5%
+      );
+      pointer-events: none;
+    }
+
+    .win-fill {
+      height: 100%;
+      border-radius: 99px;
+      transition: width 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .win-note {
+      font-size: 19px;
+      font-weight: 600;
+      color: var(--amber);
+      line-height: 1.15;
+    }
+
+    .win-note.alert { color: var(--coral); }
+
+    /* Footer Context */
+    .card-foot {
+      padding-top: 10px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .foot-task {
+      font-size: 20px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  </style>
+</head>
+<body>
+  <div id="viewport">
+    <div id="stage" class="ai-stage">
+      <!-- Top Command Bar -->
+      <header class="top-bar layer">
+        <div class="brand-left">
+          <div class="brand-title">
+            <span class="brand-bars"><i></i><i></i><i></i></span>
+            AI 工作台
+          </div>
+          <div class="fleet-summary">
+            <div class="pill"><span class="dot" id="dot-active"></span><span id="txt-active">0/4 工作中</span></div>
+            <div class="pill"><span class="dot cyan"></span><span id="txt-online">0 在线</span></div>
+            <div class="pill num" id="pill-host">CPU --% · 内存 --%</div>
+          </div>
+        </div>
+
+        <div class="top-right">
+          <button class="ui-btn" id="btn-autostart" title="开关开机自动启动">自启</button>
+          <button class="ui-btn" id="btn-refresh" title="立即刷新用量 (F5)">刷新</button>
+          <button class="ui-btn" id="btn-theme" title="切换米白/暗黑背景 (C)"></button>
+          <div class="heartbeat-track"><div class="heartbeat-runner" style="background:linear-gradient(90deg,transparent,var(--violet),transparent);"></div></div>
+          <span class="clock-now num" id="clock-now">--:--:--</span>
+        </div>
+      </header>
+
+      <!-- 4-Agent Panoramic Cards -->
+      <main class="fleet-grid layer" id="fleet-grid"></main>
+    </div>
+  </div>
+  <script src="/ai.js"></script>
+</body>
+</html>
