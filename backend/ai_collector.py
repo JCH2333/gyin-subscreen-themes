@@ -217,7 +217,6 @@ def _clean_text(raw: Any, max_len: int = 120) -> str:
         return ""
     s = str(raw)
     s = _RE_CODE_BLOCK.sub(" ", s)
-    s = _RE_INLINE_CODE.sub(" ", s)
     s = _RE_MD_LINK.sub(r"\1", s)
     s = _RE_URL.sub(" ", s)
     s = _RE_XML_TAG.sub(" ", s)
