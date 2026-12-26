@@ -85,29 +85,37 @@ def _parse_lla(lla: str) -> tuple[float | None, float | None]:
     return _one(parts[0]), _one(parts[1])
 
 
-def _is_msfs_running() -> tuple[bool, str]:
+def _scan_flight_procs() -> tuple[bool, str, bool]:
+    """Single-pass process check for both MSFS and Volanta to minimize CPU overhead."""
     sim_names = {
         "flightsimulator2024.exe": "MSFS 2024",
         "flightsimulator.exe": "MSFS 2020",
     }
+    sim_running = False
+    sim_name = ""
+    vol_running = False
     try:
         for p in psutil.process_iter(["name"]):
             n = (p.info.get("name") or "").lower()
             if n in sim_names:
-                return True, sim_names[n]
+                sim_running = True
+                sim_name = sim_names[n]
+            elif n == "volanta.exe":
+                vol_running = True
+            if sim_running and vol_running:
+                break
     except Exception:
         pass
-    return False, ""
+    return sim_running, sim_name, vol_running
+
+
+def _is_msfs_running() -> tuple[bool, str]:
+    r, n, _ = _scan_flight_procs()
+    return r, n
 
 
 def _is_volanta_running() -> bool:
-    try:
-        for p in psutil.process_iter(["name"]):
-            if (p.info.get("name") or "").lower() == "volanta.exe":
-                return True
-    except Exception:
-        pass
-    return False
+    return _scan_flight_procs()[2]
 
 
 class FlightCollector:
@@ -141,6 +149,10 @@ class FlightCollector:
         self._last_volanta_poll = 0.0
         self._last_simbrief_poll = 0.0
         self._last_pln_poll = 0.0
+        self._last_proc_scan = 0.0
+        self._cached_sim_running = False
+        self._cached_sim_name = ""
+        self._cached_vol_running = False
 
         self._alt_history: deque[float] = deque(maxlen=72)
         self._last_alt_sample = 0.0
@@ -168,7 +180,7 @@ class FlightCollector:
         if demo:
             return self._build_demo_snapshot()
         with self._lock:
-            snap = json.loads(json.dumps(self._latest))
+            snap = dict(self._latest)
         snap["server_time"] = time.time()
         snap["utc_time"] = dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S")
         snap["local_time"] = dt.datetime.now().strftime("%H:%M:%S")
@@ -176,23 +188,32 @@ class FlightCollector:
         return snap
 
     # ------------------------------------------------------------------
-    # Main polling loop
+    # Main polling loop (adaptive cadence: 2Hz in-flight, 0.5Hz standby)
     # ------------------------------------------------------------------
     def _run_loop(self) -> None:
         poll_hz = max(0.5, float(self.cfg.get("poll_hz", 2)))
-        interval = 1.0 / poll_hz
+        active_interval = 1.0 / poll_hz
+        standby_interval = 2.0
         while not self._stop.is_set():
             t0 = time.time()
             try:
                 self._tick()
             except Exception:
                 pass
+            interval = active_interval if self._sim_connected else standby_interval
             elapsed = time.time() - t0
-            self._stop.wait(max(0.1, interval - elapsed))
+            self._stop.wait(max(0.15, interval - elapsed))
 
     def _tick(self) -> None:
         now = time.time()
-        sim_running, sim_name = _is_msfs_running()
+        proc_interval = 6.0 if self._sim_connected else 4.0
+        if now - self._last_proc_scan >= proc_interval:
+            self._last_proc_scan = now
+            sr, sn, vr = _scan_flight_procs()
+            self._cached_sim_running = sr
+            self._cached_sim_name = sn
+            self._cached_vol_running = vr
+        sim_running, sim_name = self._cached_sim_running, self._cached_sim_name
         self._sim_name = sim_name
 
         # 1. External dispatch / plan sources (low frequency)
@@ -348,7 +369,7 @@ class FlightCollector:
     # Volanta reader (local .auth JWT check -> api.volanta.app)
     # ------------------------------------------------------------------
     def _poll_volanta(self) -> None:
-        running = _is_volanta_running()
+        running = self._cached_vol_running
         self._volanta_state["running"] = running
         auth_raw = self.cfg.get("volanta_auth_path") or r"%APPDATA%\Orbx\Volanta\Configuration\.auth"
         auth_path = _expand_path(auth_raw)

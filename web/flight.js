@@ -2,7 +2,7 @@
   const qs = new URLSearchParams(window.location.search);
   let demoMode = qs.get("demo") === "1";
 
-  const THEME_KEY = "subscreen_color_theme_flight";
+  const THEME_KEY = "subscreen_color_theme";
   const SUN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
   const MOON_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
 
@@ -30,7 +30,7 @@
 
   const $ = (id) => document.getElementById(id);
 
-  function applyColorTheme(mode) {
+  function applyColorTheme(mode, persistServer = false) {
     const m = mode === "light" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", m);
     try { localStorage.setItem(THEME_KEY, m); } catch (_) {}
@@ -38,23 +38,30 @@
     if (btn) {
       btn.innerHTML = m === "light" ? `${MOON_SVG}<span>暗黑</span>` : `${SUN_SVG}<span>米白</span>`;
     }
+    if (persistServer) {
+      fetch("/api/state", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ color_mode: m }),
+      }).catch(() => {});
+    }
   }
 
   function initTheme() {
     const qTheme = qs.get("theme");
     if (qTheme === "light" || qTheme === "dark") {
-      applyColorTheme(qTheme);
+      applyColorTheme(qTheme, false);
       return;
     }
     let saved = "light";
     try { saved = localStorage.getItem(THEME_KEY) || "light"; } catch (_) {}
-    applyColorTheme(saved);
+    applyColorTheme(saved, false);
   }
 
-  window.setColorTheme = applyColorTheme;
+  window.setColorTheme = (mode) => applyColorTheme(mode, true);
   window.toggleColorTheme = () => {
     const cur = document.documentElement.getAttribute("data-theme");
-    applyColorTheme(cur === "light" ? "dark" : "light");
+    applyColorTheme(cur === "light" ? "dark" : "light", true);
   };
 
   window.setDemoMode = (enabled) => {
@@ -79,15 +86,50 @@
     btn.innerHTML = autostartOn ? `<span class="dot ok" style="width:8px;height:8px;"></span><span>自启开</span>` : `<span>自启</span>`;
   };
 
-  async function loadAutostart() {
+  async function loadSharedState() {
     try {
-      const r = await fetch("/api/autostart?theme=flight", { cache: "no-store" });
+      const r = await fetch("/api/state", { cache: "no-store" });
       if (r.ok) {
         const d = await r.json();
-        window.syncAutostartUI(d.enabled);
+        window.syncAutostartUI(d.autostart);
+        if (!qs.get("theme") && (d.color_mode === "light" || d.color_mode === "dark")) {
+          applyColorTheme(d.color_mode, false);
+        }
       }
     } catch (_) {}
   }
+
+  async function triggerSwitch() {
+    const btn = $("btn-switch");
+    if (btn) {
+      btn.disabled = true;
+      btn.querySelector("span").textContent = "切换中…";
+    }
+    try {
+      const r = await fetch("/api/switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target: "ai" }),
+      });
+      if (r.ok) {
+        const d = await r.json();
+        if (!d.host_switched) {
+          const curTheme = document.documentElement.getAttribute("data-theme") || "light";
+          window.location.href = `/ai.html?demo=${demoMode ? 1 : 0}&theme=${curTheme}`;
+        }
+      }
+    } catch (_) {
+      if (btn) {
+        btn.disabled = false;
+        btn.querySelector("span").textContent = "切AI工作台";
+      }
+    }
+  }
+
+  $("btn-switch").addEventListener("click", (e) => {
+    e.stopPropagation();
+    triggerSwitch();
+  });
 
   $("btn-autostart").addEventListener("click", async (e) => {
     e.stopPropagation();
@@ -95,7 +137,7 @@
       const r = await fetch("/api/autostart", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ theme: "flight", enabled: !autostartOn }),
+        body: JSON.stringify({ enabled: !autostartOn }),
       });
       if (r.ok) {
         const d = await r.json();
@@ -123,6 +165,8 @@
       poll();
     } else if (e.key === "c" || e.key === "C") {
       window.toggleColorTheme();
+    } else if (e.key === "s" || e.key === "S") {
+      triggerSwitch();
     } else if (e.key === "F5") {
       e.preventDefault();
       fetch("/api/refresh").finally(poll);
@@ -295,15 +339,45 @@
 
   initTheme();
   syncDemoBtn();
-  loadAutostart();
+  loadSharedState();
+
+  function updateUtcClock() {
+    const d = new Date();
+    const s =
+      String(d.getUTCHours()).padStart(2, "0") +
+      ":" +
+      String(d.getUTCMinutes()).padStart(2, "0") +
+      ":" +
+      String(d.getUTCSeconds()).padStart(2, "0");
+    const el1 = $("utc-clock");
+    const el2 = $("sb-utc");
+    if (el1 && el1.textContent !== s) el1.textContent = s;
+    if (el2 && el2.textContent !== s) el2.textContent = s;
+  }
+  updateUtcClock();
+  setInterval(updateUtcClock, 1000);
+
+  let pollTimer = null;
+  let lastLive = false;
 
   async function poll() {
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
     try {
-      const res = await fetch(`/api/flight?demo=${demoMode ? 1 : 0}`, { cache: "no-store" });
-      if (res.ok) render(await res.json());
+      if (!document.hidden) {
+        const res = await fetch(`/api/flight?demo=${demoMode ? 1 : 0}`, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          lastLive = data.mode === "live";
+          render(data);
+        }
+      }
     } catch (_) {}
+    // Adaptive cadence: 500ms while actively flying, 2000ms in standby (4x less idle CPU)
+    pollTimer = setTimeout(poll, lastLive ? 500 : 2000);
   }
 
   poll();
-  setInterval(poll, 500);
 })();

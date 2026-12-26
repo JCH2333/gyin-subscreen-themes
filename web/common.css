@@ -243,6 +243,16 @@ html, body {
   color: var(--emerald);
 }
 
+.ui-btn.switch-btn {
+  background: var(--cyan-soft);
+  border-color: var(--cyan-border);
+  color: var(--cyan);
+}
+
+.ui-btn.switch-btn:hover {
+  filter: brightness(1.08);
+}
+
 .ui-btn svg {
   width: 18px;
   height: 18px;
@@ -278,15 +288,15 @@ html, body {
 }
 
 .dot.pulse {
-  animation: pulseGlow 2.2s ease-in-out infinite;
+  animation: pulseGlow 2.4s steps(4, end) infinite;
 }
 
 @keyframes pulseGlow {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.45; transform: scale(0.82); }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
 }
 
-/* Discreet anti-sleep micro pulse bar (prevents 15s static screen sleep on USB monitor) */
+/* Low-power stepped anti-sleep indicator (avoids 60fps continuous GPU compositing) */
 .heartbeat-track {
   position: relative;
   width: 44px;
@@ -305,7 +315,7 @@ html, body {
   height: 100%;
   border-radius: 99px;
   background: linear-gradient(90deg, transparent, var(--cyan), transparent);
-  animation: sweepRunner 3.4s ease-in-out infinite;
+  animation: sweepRunner 6s steps(8, end) infinite;
 }
 
 @keyframes sweepRunner {

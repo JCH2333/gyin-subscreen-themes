@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 轻量本地 HTTP 遥测与静态页面服务（仅绑定 127.0.0.1）
-可嵌入单个无边框窗口（port=0 零端口冲突），也可独立运行用于调试/截图验收。
+可嵌入单个无边框窗口（port=0 零端口冲突），支持跨界面共享状态、统一开机自启与切换控制。
 """
 
 from __future__ import annotations
@@ -13,11 +13,12 @@ import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .ai_collector import AICollector
 from .autostart import is_autostart_enabled, set_autostart
 from .flight_collector import FlightCollector
+from .state import load_state, save_state
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -52,9 +53,17 @@ def load_config() -> dict[str, Any]:
 class EmbeddedTelemetryServer:
     """In-process loopback HTTP server that serves static web assets + JSON APIs."""
 
-    def __init__(self, mode: str = "both", port: int = 0) -> None:
+    def __init__(
+        self,
+        mode: str = "both",
+        port: int = 0,
+        on_switch: Callable[[str], None] | None = None,
+        on_quit: Callable[[], None] | None = None,
+    ) -> None:
         self.cfg = load_config()
         self.mode = mode
+        self.on_switch = on_switch
+        self.on_quit = on_quit
         self.flight: FlightCollector | None = FlightCollector(self.cfg) if mode in ("flight", "both") else None
         self.ai: AICollector | None = AICollector(self.cfg) if mode in ("ai", "both") else None
         self._httpd: ThreadingHTTPServer | None = None
@@ -81,9 +90,20 @@ class EmbeddedTelemetryServer:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                self.wfile.flush()
+
+            def _read_json_body(self) -> dict[str, Any]:
+                length = int(self.headers.get("Content-Length") or 0)
+                if 0 < length <= 8192:
+                    try:
+                        data = json.loads(self.rfile.read(length).decode("utf-8", errors="replace"))
+                        return data if isinstance(data, dict) else {}
+                    except Exception:
+                        return {}
+                return {}
 
             def _serve_file(self, rel: str) -> None:
-                clean = rel.lstrip("/") or "flight.html"
+                clean = rel.lstrip("/") or "ai.html"
                 target = (WEB_DIR / clean).resolve()
                 if not str(target).startswith(str(WEB_DIR.resolve())) or not target.is_file():
                     self.send_error(404, "Not Found")
@@ -105,12 +125,6 @@ class EmbeddedTelemetryServer:
                 self.end_headers()
                 self.wfile.write(data)
 
-            def _resolve_theme(self, qs: dict[str, list[str]]) -> str:
-                t = (qs.get("theme", [""])[0] or "").strip().lower()
-                if t in ("flight", "ai"):
-                    return t
-                return parent.mode if parent.mode in ("flight", "ai") else "flight"
-
             def do_GET(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
                 qs = urllib.parse.parse_qs(parsed.query)
@@ -130,8 +144,12 @@ class EmbeddedTelemetryServer:
                     else:
                         self._send_json(parent.ai.get_snapshot(demo=demo))
                 elif path == "/api/autostart":
-                    theme = self._resolve_theme(qs)
-                    self._send_json({"ok": True, "theme": theme, "enabled": is_autostart_enabled(theme)})
+                    self._send_json({"ok": True, "enabled": is_autostart_enabled()})
+                elif path == "/api/state":
+                    st = load_state()
+                    st["autostart"] = is_autostart_enabled()
+                    st["mode"] = parent.mode
+                    self._send_json({"ok": True, **st})
                 elif path == "/api/refresh":
                     if parent.flight:
                         parent.flight.force_refresh()
@@ -143,24 +161,39 @@ class EmbeddedTelemetryServer:
 
             def do_POST(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
-                qs = urllib.parse.parse_qs(parsed.query)
-                if parsed.path != "/api/autostart":
-                    self.send_error(404, "Not Found")
-                    return
-                length = int(self.headers.get("Content-Length") or 0)
-                body = {}
-                if 0 < length <= 4096:
-                    try:
-                        body = json.loads(self.rfile.read(length).decode("utf-8", errors="replace"))
-                    except Exception:
-                        body = {}
-                theme = str(body.get("theme") or self._resolve_theme(qs)).lower()
-                if "enabled" in body:
-                    target_enabled = bool(body["enabled"])
+                path = parsed.path
+                body = self._read_json_body()
+
+                if path == "/api/autostart":
+                    if "enabled" in body:
+                        target_enabled = bool(body["enabled"])
+                    else:
+                        target_enabled = not is_autostart_enabled()
+                    res = set_autostart(target_enabled)
+                    self._send_json(res, 200 if res.get("ok") else 400)
+                elif path == "/api/state":
+                    updates = {}
+                    if body.get("color_mode") in ("light", "dark"):
+                        updates["color_mode"] = body["color_mode"]
+                    if body.get("last_theme") in ("flight", "ai"):
+                        updates["last_theme"] = body["last_theme"]
+                    st = save_state(**updates)
+                    self._send_json({"ok": True, **st})
+                elif path == "/api/switch":
+                    target = str(body.get("target") or "").strip().lower()
+                    if target not in ("flight", "ai"):
+                        target = "flight" if parent.mode == "ai" else "ai"
+                    save_state(last_theme=target)
+                    host_switched = parent.on_switch is not None
+                    self._send_json({"ok": True, "target": target, "host_switched": host_switched})
+                    if parent.on_switch is not None:
+                        threading.Thread(target=parent.on_switch, args=(target,), daemon=True).start()
+                elif path == "/api/quit":
+                    self._send_json({"ok": True})
+                    if parent.on_quit is not None:
+                        threading.Thread(target=parent.on_quit, daemon=True).start()
                 else:
-                    target_enabled = not is_autostart_enabled(theme)
-                res = set_autostart(theme, target_enabled)
-                self._send_json(res, 200 if res.get("ok") else 400)
+                    self.send_error(404, "Not Found")
 
         self._httpd = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         self.port = int(self._httpd.server_address[1])

@@ -60,7 +60,7 @@
       font-size: 22px;
       color: var(--text-secondary);
       font-weight: 600;
-      max-width: 390px;
+      max-width: 300px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -99,7 +99,7 @@
     .right-controls {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
     }
 
     .zulu-clock {
@@ -584,7 +584,11 @@
         </div>
 
         <div class="right-controls">
-          <button class="ui-btn" id="btn-autostart" title="开关开机自动启动">自启</button>
+          <button class="ui-btn switch-btn" id="btn-switch" title="关闭当前并切换到AI工作台副屏 (S)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M16 3l4 4-4 4"/><path d="M20 7H4"/><path d="M8 21l-4-4 4-4"/><path d="M4 17h16"/></svg>
+            <span>切AI工作台</span>
+          </button>
+          <button class="ui-btn" id="btn-autostart" title="开关开机自动启动（双界面共享）">自启</button>
           <button class="ui-btn" id="btn-demo" title="切换演示数据 (D)">演示</button>
           <button class="ui-btn" id="btn-theme" title="切换米白/暗黑背景 (C)"></button>
           <div class="heartbeat-track"><div class="heartbeat-runner"></div></div>

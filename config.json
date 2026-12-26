@@ -18,9 +18,10 @@
   },
   "ai": {
     "quotacard_config_path": "",
-    "quota_poll_sec": 30,
-    "status_poll_sec": 2,
+    "quota_poll_sec": 45,
+    "status_poll_sec": 3,
     "active_window_sec": 25,
-    "recent_window_sec": 240
+    "recent_window_sec": 240,
+    "waiting_window_sec": 1800
   }
 }

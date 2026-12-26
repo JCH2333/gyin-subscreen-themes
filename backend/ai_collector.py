@@ -2,21 +2,32 @@
 """
 AI 监控副屏数据采集器（DSH / Codex / Claude / Antigravity）
 =====================================================================
-100% 合法只读，复用用户现有 QuotaCard（collect.py）与本地用量账本（sources.js）接口：
+100% 合法只读，复用用户现有 QuotaCard（collect.py）与本地用量/会话日志：
   1. DSH (DeepSeek Harness):
-     - 用量：复用 quotacard config.json 的 opendesign http-json 接口（5h / 7d 额度与重置时间）
-             + 本地 ~/.dsh/dsh-usage/usage-ledger.json 今日调用统计
-     - 状态：检测 DeepSeek Harness 进程 + ~/.dsh/sessions/**/*.jsonl* 近期写入时间 + 窗口标题
+     - 用量：OpenDesign 接口（5h / 7d 额度与重置时间）+ 本地 usage-ledger.json
+     - 状态/提问/汇报：进程 + ~/.dsh/sessions/**/session*.jsonl(.zstd) 最新轮次
   2. Codex (OpenAI):
-     - 用量：本地 ~/.codex/sessions/**/rollout-*.jsonl 尾部 rate_limits（含耗尽窗口历史回溯）
-     - 状态：检测 codex.exe 进程 + 会话 JSONL 写入活跃度
+     - 用量：本地 ~/.codex/sessions/**/rollout-*.jsonl 尾部 rate_limits
+     - 状态/提问/汇报：进程 + task_started/task_complete + AgentMessage / 审批提问
   3. Claude (Anthropic):
-     - 用量：优先 ~/.claude/plugins/store/usage-band_*.json & token-weather-usage_inline-*.json；
-             若缺失则回退读取本机 %LOCALAPPDATA%\\Claude-Data\\claude_*\\plan-usage-history.json
-     - 状态：检测 claude/Claude 进程 + ~/.claude/projects 与 Claude-Data 会话活跃度
+     - 用量：~/.claude/plugins/store 或 %LOCALAPPDATA%\\Claude-Data\\*\\plan-usage-history.json
+     - 状态/提问/汇报：进程 + ~/.claude/projects/**/*.jsonl + Claude-Data 会话元数据
   4. Antigravity (Google Gemini):
-     - 用量：本地 %LOCALAPPDATA%\\AntigravityContextMeter\\accounts_v1.json（5h / 7d 池与重置倒计时）
-     - 状态：检测 Antigravity.exe 进程 + ~/.gemini/antigravity/brain/* transcript.jsonl 写入活跃度
+     - 用量：%LOCALAPPDATA%\\AntigravityContextMeter\\accounts_v1.json
+     - 状态/提问/汇报：只读 conversation_summaries.db + transcript.jsonl（含 ask_question / 审批 / 焦点 / 步骤 / 回复）
+
+五态分明：
+  - waiting  (待回复)：AI 正在提问或等待用户确认，醒目标识并滚动显示具体问题
+  - working  (工作中)：AI 正在执行任务，滚动显示会话名与实时状态汇报
+  - recent   (刚活跃)：短时间内刚结束运行，仅显示最后运行时间
+  - idle     (待机中)：应用后台在线未在工作，仅显示最后运行时间
+  - offline  (未启动)：应用未启动，仅显示最后运行时间
+
+性能优化：
+  - 目录扫描 15s 缓存 + os.scandir 替代递归 glob，常规 3s 周期仅做极轻量 os.stat()
+  - SQLite DB 与 -wal mtime 守卫，无变化时零查询
+  - 进程与 Win32 窗口标题 6s 缓存，且无目标进程时跳过 EnumWindows
+  - 零 deepcopy JSON 序列化快照
 """
 
 from __future__ import annotations
@@ -25,6 +36,8 @@ import datetime as dt
 import glob
 import json
 import os
+import re
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -34,8 +47,52 @@ from typing import Any
 
 import psutil
 
+try:
+    import zstandard as _zstd
+except ImportError:
+    _zstd = None
+
 
 HOME = Path.home()
+
+_RE_CODE_BLOCK = re.compile(r"```[\s\S]*?```")
+_RE_INLINE_CODE = re.compile(r"`[^`\n]+`")
+_RE_URL = re.compile(r"(?:https?|file)://\S+")
+_RE_MD_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_RE_XML_TAG = re.compile(r"<[^>]{1,60}>")
+_RE_WS = re.compile(r"\s+")
+
+_TOOL_NAME_CN = {
+    "read_file": "读取",
+    "edit_file": "编辑",
+    "write_file": "写入",
+    "run_command": "执行命令",
+    "search_web": "检索网页",
+    "invoke_subagent": "调用子代理",
+    "mcp_agy-fast_fast_apply_edits": "批量编辑",
+    "mcp_agy-fast_fast_batch_search": "搜索代码",
+    "mcp_agy-fast_fast_run_checks": "运行检查",
+    "mcp_agy-fast_fast_quick_outline": "分析代码结构",
+    "mcp_agy-fast_fast_read_slices": "读取代码片段",
+    "read": "读取",
+    "edit": "编辑",
+    "write": "写入",
+    "bash": "执行命令",
+    "win_bash": "执行命令",
+    "run_code": "执行脚本",
+    "grep": "搜索代码",
+    "glob": "检索文件",
+    "exec": "执行命令",
+}
+
+_ASK_TOOL_NAMES = {
+    "ask_question",
+    "askuserquestion",
+    "ask_user",
+    "ask_user_question",
+    "request_user_input",
+    "user_question",
+}
 
 
 def _num(v: Any, default: float | None = None) -> float | None:
@@ -51,11 +108,26 @@ def _num(v: Any, default: float | None = None) -> float | None:
 
 
 def _iso_to_epoch(s: Any) -> int | None:
+    f = _iso_to_epoch_float(s)
+    return int(f) if f is not None else None
+
+
+def _iso_to_epoch_float(s: Any) -> float | None:
     if not s:
         return None
     txt = str(s).strip()
+    if not txt or txt.startswith("0001-01-01"):
+        return None
     if txt.endswith("Z"):
         txt = txt[:-1] + "+00:00"
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(\.\d+)?([+-]\d{2}:?\d{2})?$", txt)
+    if m:
+        base, frac, tz = m.group(1).replace(" ", "T"), m.group(2) or "", m.group(3) or ""
+        if len(frac) > 7:
+            frac = frac[:7]
+        if tz and len(tz) == 5 and ":" not in tz:
+            tz = tz[:3] + ":" + tz[3:]
+        txt = base + frac + (tz or "+00:00")
     try:
         d = dt.datetime.fromisoformat(txt)
     except ValueError:
@@ -65,7 +137,7 @@ def _iso_to_epoch(s: Any) -> int | None:
             return None
     if d.tzinfo is None:
         d = d.replace(tzinfo=dt.timezone.utc)
-    return int(d.timestamp())
+    return d.timestamp()
 
 
 def _pick_win(seconds: float | None) -> tuple[str | None, str | None]:
@@ -115,19 +187,320 @@ def _format_reset_left(resets_at: int | None, now: float) -> str:
     return f"{mins}分"
 
 
-def _newest_mtime(patterns: list[str]) -> tuple[float, str]:
+def _format_last_run(ts: float | None, now: float) -> str:
+    if not ts or ts <= 0:
+        return "暂无运行记录"
+    age = max(0, int(now - ts))
+    if age < 20:
+        return "最后运行 刚刚"
+    if age < 60:
+        return f"最后运行 {age}秒前"
+    if age < 3600:
+        return f"最后运行 {age // 60}分钟前"
+    try:
+        d = dt.datetime.fromtimestamp(ts)
+        now_dt = dt.datetime.fromtimestamp(now)
+        if d.date() == now_dt.date():
+            return f"最后运行 今日 {d.strftime('%H:%M')}"
+        if d.date() == (now_dt.date() - dt.timedelta(days=1)):
+            return f"最后运行 昨日 {d.strftime('%H:%M')}"
+        if d.year == now_dt.year:
+            return f"最后运行 {d.strftime('%m/%d %H:%M')}"
+        return f"最后运行 {d.strftime('%Y/%m/%d')}"
+    except (OSError, OverflowError, ValueError):
+        return f"最后运行 {age // 3600}小时前"
+
+
+def _clean_text(raw: Any, max_len: int = 120) -> str:
+    if not raw:
+        return ""
+    s = str(raw)
+    s = _RE_CODE_BLOCK.sub(" ", s)
+    s = _RE_INLINE_CODE.sub(" ", s)
+    s = _RE_MD_LINK.sub(r"\1", s)
+    s = _RE_URL.sub(" ", s)
+    s = _RE_XML_TAG.sub(" ", s)
+    s = s.replace("**", "").replace("__", "").replace("`", "")
+    lines = [ln.strip().lstrip("#>-•* ").strip() for ln in s.splitlines()]
+    lines = [ln for ln in lines if ln and not ln.startswith("---")]
+    if not lines:
+        return ""
+    joined = " ".join(lines[:2])
+    joined = _RE_WS.sub(" ", joined).strip()
+    if len(joined) > max_len:
+        joined = joined[: max_len - 1].rstrip(" ,.;:，。；：") + "…"
+    return joined
+
+
+def _extract_user_question(raw: Any, max_len: int = 150) -> str:
+    """
+    High-precision detector for genuine AI questions awaiting user reply.
+    Strips code blocks and URLs first so '?' in code/URLs never false-triggers.
+    Returns concise extracted question sentence(s), or '' if not asking a question.
+    """
+    if not raw:
+        return ""
+    s = str(raw)
+    s = _RE_CODE_BLOCK.sub(" ", s)
+    s = _RE_INLINE_CODE.sub(" ", s)
+    s = _RE_MD_LINK.sub(r"\1", s)
+    s = _RE_URL.sub(" ", s)
+    s = _RE_XML_TAG.sub(" ", s)
+    s = s.replace("**", "").replace("__", "").replace("`", "")
+
+    if "?" not in s and "？" not in s:
+        return ""
+
+    # Split into clean sentences keeping question marks attached
+    questions: list[str] = []
+    for line in s.splitlines():
+        line = line.strip().lstrip("#>-•*0123456789.、 ").strip()
+        if not line or ("?" not in line and "？" not in line):
+            continue
+        # Break by Chinese/English sentence terminators while keeping ? / ？
+        parts = re.split(r"(?<=[。！？!?])", line)
+        for seg in parts:
+            seg = _RE_WS.sub(" ", seg).strip()
+            if len(seg) < 4:
+                continue
+            if seg.endswith("？") or seg.endswith("?"):
+                # Skip tiny standalone punctuation or pure English filler like "Why?"
+                if len(seg.rstrip("？? ")) >= 3:
+                    questions.append(seg)
+
+    if not questions:
+        return ""
+
+    # Take up to the last 2 questions (typically the core decision prompt at end of reply)
+    picked = " ".join(questions[-2:])
+    if len(picked) > max_len:
+        picked = picked[: max_len - 1].rstrip(" ,.;:，。；：") + "…"
+    return picked
+
+
+def _extract_ask_tool_question(args: dict[str, Any]) -> str:
+    """Extract readable question text from ask_question / AskUserQuestion / request_user_input args."""
+    if not isinstance(args, dict):
+        return ""
+    qs = _parse_arg_value(args.get("questions"))
+    if isinstance(qs, list) and qs:
+        items: list[str] = []
+        for q in qs[:2]:
+            if isinstance(q, dict):
+                qt = _clean_text(q.get("question") or q.get("prompt") or q.get("header") or "", 90)
+                if qt:
+                    items.append(qt)
+            elif isinstance(q, str) and q.strip():
+                items.append(_clean_text(q, 90))
+        if items:
+            return " / ".join(items)
+    for k in ("question", "prompt", "message", "title"):
+        v = _parse_arg_value(args.get(k))
+        if isinstance(v, str) and v.strip():
+            return _clean_text(v, 110)
+    return "等待你的选择与回复"
+
+
+def _parse_arg_value(val: Any) -> Any:
+    if not isinstance(val, str):
+        return val
+    s = val.strip()
+    if not s:
+        return ""
+    if (s[0] == '"' and s[-1] == '"') or (s[0] in "[{" and s[-1] in "]}"):
+        try:
+            return json.loads(s)
+        except Exception:
+            return s.strip('"')
+    return s
+
+
+def _read_jsonl_tail(path: str, max_bytes: int = 131072, max_lines: int = 80) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            start = max(0, size - max_bytes)
+            fh.seek(start)
+            chunk = fh.read()
+        lines = chunk.splitlines()
+        if start > 0 and lines:
+            lines = lines[1:]
+        for ln in lines[-max_lines:]:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                obj = json.loads(ln.decode("utf-8", errors="replace"))
+                if isinstance(obj, dict):
+                    rows.append(obj)
+            except Exception:
+                continue
+    except OSError:
+        pass
+    return rows
+
+
+def _read_first_jsonl_line(path: str) -> dict[str, Any]:
+    try:
+        with open(path, "rb") as fh:
+            line = fh.readline(32768)
+        if line:
+            obj = json.loads(line.decode("utf-8", errors="replace"))
+            if isinstance(obj, dict):
+                return obj
+    except Exception:
+        pass
+    return {}
+
+
+def _stat_mtime(path: str) -> float:
+    if not path:
+        return 0.0
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def _discover_newest_dsh_session() -> tuple[float, str]:
+    """Fast scandir lookup of newest DSH session file (avoids walking 780+ files every tick)."""
+    root = HOME / ".dsh" / "sessions"
+    if not root.is_dir():
+        return 0.0, ""
     best_t = 0.0
     best_p = ""
-    for pat in patterns:
-        for p in glob.glob(pat, recursive=True):
+    try:
+        ws_dirs: list[tuple[float, str]] = []
+        with os.scandir(root) as it:
+            for e in it:
+                if e.is_dir():
+                    try:
+                        ws_dirs.append((e.stat().st_mtime, e.path))
+                    except OSError:
+                        continue
+        ws_dirs.sort(key=lambda x: x[0], reverse=True)
+        # Only inspect top 8 most recently touched workspace folders
+        for _, ws_path in ws_dirs[:8]:
             try:
-                mt = os.path.getmtime(p)
-                if mt > best_t:
-                    best_t = mt
-                    best_p = p
+                sess_dirs: list[tuple[float, str]] = []
+                with os.scandir(ws_path) as sit:
+                    for se in sit:
+                        if se.is_dir():
+                            try:
+                                sess_dirs.append((se.stat().st_mtime, se.path))
+                            except OSError:
+                                continue
+                        elif se.is_file() and se.name.startswith("session") and ".jsonl" in se.name:
+                            mt = se.stat().st_mtime
+                            if mt > best_t:
+                                best_t, best_p = mt, se.path
+                sess_dirs.sort(key=lambda x: x[0], reverse=True)
+                for _, sp in sess_dirs[:4]:
+                    with os.scandir(sp) as fit:
+                        for fe in fit:
+                            if fe.is_file() and fe.name.startswith("session") and ".jsonl" in fe.name:
+                                try:
+                                    mt = fe.stat().st_mtime
+                                    if mt > best_t:
+                                        best_t, best_p = mt, fe.path
+                                except OSError:
+                                    continue
             except OSError:
                 continue
+    except OSError:
+        pass
     return best_t, best_p
+
+
+def _discover_newest_codex_session() -> tuple[float, str]:
+    """Fast scandir lookup descending YYYY/MM/DD newest folders first."""
+    root = HOME / ".codex" / "sessions"
+    if not root.is_dir():
+        return 0.0, ""
+    best_t = 0.0
+    best_p = ""
+    try:
+        def _sorted_dirs(p: Path, limit: int = 3) -> list[Path]:
+            items = []
+            with os.scandir(p) as it:
+                for e in it:
+                    if e.is_dir():
+                        items.append((e.name, Path(e.path)))
+            items.sort(key=lambda x: x[0], reverse=True)
+            return [x[1] for x in items[:limit]]
+
+        for ydir in _sorted_dirs(root, 2):
+            for mdir in _sorted_dirs(ydir, 2):
+                for ddir in _sorted_dirs(mdir, 4):
+                    with os.scandir(ddir) as fit:
+                        for fe in fit:
+                            if fe.is_file() and fe.name.startswith("rollout-") and fe.name.endswith(".jsonl"):
+                                try:
+                                    mt = fe.stat().st_mtime
+                                    if mt > best_t:
+                                        best_t, best_p = mt, fe.path
+                                except OSError:
+                                    continue
+                    if best_p:
+                        return best_t, best_p
+    except OSError:
+        pass
+    return best_t, best_p
+
+
+def _discover_newest_claude_files() -> tuple[float, str, float, str]:
+    """Fast discovery of newest Claude CLI .jsonl and Claude-Data local_*.json."""
+    jl_t, jl_p = 0.0, ""
+    meta_t, meta_p = 0.0, ""
+
+    proj_root = HOME / ".claude" / "projects"
+    if proj_root.is_dir():
+        for p in glob.glob(str(proj_root / "**" / "*.jsonl"), recursive=True):
+            mt = _stat_mtime(p)
+            if mt > jl_t:
+                jl_t, jl_p = mt, p
+
+    cd_root = HOME / "AppData" / "Local" / "Claude-Data"
+    if cd_root.is_dir():
+        for p in glob.glob(str(cd_root / "*" / "local-agent-mode-sessions" / "**" / "*.jsonl"), recursive=True):
+            mt = _stat_mtime(p)
+            if mt > jl_t:
+                jl_t, jl_p = mt, p
+        for p in glob.glob(str(cd_root / "*" / "claude-code-sessions" / "**" / "local_*.json"), recursive=True):
+            mt = _stat_mtime(p)
+            if mt > meta_t:
+                meta_t, meta_p = mt, p
+
+    return jl_t, jl_p, meta_t, meta_p
+
+
+def _discover_newest_antigravity_transcript() -> tuple[float, str, str]:
+    """Fast scandir lookup of newest Antigravity transcript.jsonl -> (mtime, path, conv_id)."""
+    brain_dir = HOME / ".gemini" / "antigravity" / "brain"
+    best_t = 0.0
+    best_p = ""
+    best_cid = ""
+    if not brain_dir.is_dir():
+        return best_t, best_p, best_cid
+    try:
+        with os.scandir(brain_dir) as it:
+            for entry in it:
+                if not entry.is_dir():
+                    continue
+                cand = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+                try:
+                    mt = os.path.getmtime(cand)
+                    if mt > best_t:
+                        best_t = mt
+                        best_p = cand
+                        best_cid = entry.name
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return best_t, best_p, best_cid
 
 
 def _enum_window_titles() -> dict[int, str]:
@@ -163,8 +536,31 @@ def _enum_window_titles() -> dict[int, str]:
     return titles
 
 
+def _join_status_parts(parts: list[str], max_total: int = 220) -> str:
+    cleaned: list[str] = []
+    seen_lower: list[str] = []
+    for raw in parts:
+        p = _clean_text(raw, max_len=115)
+        if not p:
+            continue
+        pl = p.lower()
+        if any(pl == s or (len(pl) >= 8 and (pl in s or s in pl)) for s in seen_lower):
+            continue
+        cleaned.append(p)
+        seen_lower.append(pl)
+    if not cleaned:
+        return ""
+    if len(cleaned) >= 2 and cleaned[0].startswith("【") and cleaned[0].endswith("】"):
+        out = cleaned[0] + " · ".join(cleaned[1:])
+    else:
+        out = " · ".join(cleaned)
+    if len(out) > max_total:
+        out = out[: max_total - 1].rstrip(" ·,.;:，。；：") + "…"
+    return out
+
+
 class AICollector:
-    """Thread-safe collector for DSH, Codex, Claude, and Antigravity quotas + live status."""
+    """Low-CPU thread-safe collector for DSH, Codex, Claude, and Antigravity quotas + 5-state status."""
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg.get("ai", {})
@@ -173,12 +569,28 @@ class AICollector:
         self._thread: threading.Thread | None = None
 
         self._quota_cache: dict[str, dict[str, Any]] = {}
+        self._session_cache: dict[str, tuple[tuple[str, float, int], dict[str, Any]]] = {}
+        self._ag_db_sig: tuple[float, int, float, int] = (0.0, 0, 0.0, 0)
+        self._ag_db_cache: dict[str, Any] = {}
+
+        # Throttled discovery & process caches (cuts CPU by 5-10x)
+        self._last_discovery = 0.0
+        self._discovered_paths: dict[str, str] = {}
+        self._last_proc_scan = 0.0
+        self._cached_procs: dict[str, list[tuple[int, str]]] = {
+            "dsh": [], "codex": [], "claude": [], "antigravity": []
+        }
+
         self._last_quota_poll = 0.0
         self._last_quota_ok_at = 0
+        try:
+            psutil.cpu_percent(interval=None)
+        except Exception:
+            pass
 
         self._latest: dict[str, Any] = {
             "agents": [],
-            "summary": {"active_count": 0, "running_count": 0, "total": 4},
+            "summary": {"active_count": 0, "waiting_count": 0, "running_count": 0, "total": 4},
             "quota_updated_at": 0,
         }
 
@@ -194,24 +606,40 @@ class AICollector:
 
     def force_refresh(self) -> None:
         self._last_quota_poll = 0.0
+        self._last_discovery = 0.0
+        self._last_proc_scan = 0.0
 
     def get_snapshot(self, demo: bool = False) -> dict[str, Any]:
         if demo:
             return self._build_demo_snapshot()
         with self._lock:
-            snap = json.loads(json.dumps(self._latest))
+            base = self._latest
+            agents_copy = []
+            for ag in base.get("agents", []):
+                ag_c = dict(ag)
+                ag_c["windows"] = [dict(w) for w in ag.get("windows", [])]
+                agents_copy.append(ag_c)
+            snap = {
+                "demo": False,
+                "agents": agents_copy,
+                "summary": dict(base.get("summary") or {}),
+                "quota_updated_at": base.get("quota_updated_at", 0),
+            }
         now = time.time()
         snap["server_time"] = now
         snap["local_time"] = dt.datetime.now().strftime("%H:%M:%S")
         snap["local_date"] = dt.datetime.now().strftime("%Y.%m.%d")
-        # Refresh dynamic countdown labels cleanly on every read
-        for ag in snap.get("agents", []):
-            for w in ag.get("windows", []):
+        for ag in snap["agents"]:
+            for w in ag["windows"]:
                 w["reset_left"] = _format_reset_left(w.get("resets_at"), now)
+            ts = ag.get("last_active_ts")
+            if ts:
+                ag["last_active_sec"] = max(0, int(now - ts))
+                ag["last_run_text"] = _format_last_run(ts, now)
         return snap
 
     def _run_loop(self) -> None:
-        status_sec = max(1.0, float(self.cfg.get("status_poll_sec", 2)))
+        status_sec = max(1.5, float(self.cfg.get("status_poll_sec", 3)))
         while not self._stop.is_set():
             t0 = time.time()
             try:
@@ -222,7 +650,7 @@ class AICollector:
 
     def _tick(self) -> None:
         now = time.time()
-        quota_sec = max(10.0, float(self.cfg.get("quota_poll_sec", 30)))
+        quota_sec = max(15.0, float(self.cfg.get("quota_poll_sec", 45)))
         if now - self._last_quota_poll >= quota_sec or not self._quota_cache:
             self._last_quota_poll = now
             self._poll_all_quotas()
@@ -231,13 +659,15 @@ class AICollector:
         statuses = self._poll_live_statuses(now)
         agents = self._assemble_agents(statuses, now)
         active_count = sum(1 for a in agents if a["state"] == "working")
-        running_count = sum(1 for a in agents if a["state"] in ("working", "recent", "idle"))
+        waiting_count = sum(1 for a in agents if a["state"] == "waiting")
+        running_count = sum(1 for a in agents if a["state"] in ("waiting", "working", "recent", "idle"))
 
         snap = {
             "demo": False,
             "agents": agents,
             "summary": {
                 "active_count": active_count,
+                "waiting_count": waiting_count,
                 "running_count": running_count,
                 "total": len(agents),
                 "cpu_pct": round(psutil.cpu_percent(interval=None)),
@@ -272,10 +702,8 @@ class AICollector:
         self._quota_cache["claude"] = self._quota_claude()
         self._quota_cache["antigravity"] = self._quota_antigravity(cards_by_id.get("gemini") or {})
 
-    # --- 1. DSH (OpenDesign Go / DeepSeek Harness) ---
     def _quota_dsh(self, card: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {"ok": False, "plan": "OpenDesign Go", "windows": [], "today_calls": None}
-        # Today's local ledger stats (read-only)
         ledger_path = HOME / ".dsh" / "dsh-usage" / "usage-ledger.json"
         if ledger_path.is_file():
             try:
@@ -296,14 +724,12 @@ class AICollector:
             except Exception:
                 pass
 
-        # Configured http-json endpoint (exact same request as quotacard collect.py)
         h = card.get("http") or {}
         url = h.get("url")
         headers = {"Accept": "application/json", "User-Agent": "QuotaCard/1.0"}
         if isinstance(h.get("headers"), dict):
             headers.update({str(k): str(v) for k, v in h["headers"].items()})
 
-        # Fallback to ~/.dsh/opendesign-usage.json if quotacard config missing
         if not url:
             od_file = HOME / ".dsh" / "opendesign-usage.json"
             if od_file.is_file():
@@ -356,7 +782,6 @@ class AICollector:
             out["note"] = f"接口暂不可达 ({type(e).__name__})"
         return out
 
-    # --- 2. Codex (OpenAI local sessions JSONL) ---
     @staticmethod
     def _codex_tail(f: str, max_bytes: int = 262144) -> dict[str, Any] | None:
         with open(f, "rb") as fh:
@@ -410,7 +835,6 @@ class AICollector:
             out["captured_at"] = int(os.path.getmtime(f))
             return out
 
-        # Exhausted-window fallback across recent sessions (exact logic from collect.py)
         now = time.time()
         for hf in files[:10]:
             try:
@@ -448,10 +872,8 @@ class AICollector:
                     return out
         return out
 
-    # --- 3. Claude (Plugin Store -> Claude-Data plan-usage-history.json fallback) ---
     def _quota_claude(self) -> dict[str, Any]:
         out: dict[str, Any] = {"ok": False, "plan": "Claude Pro", "windows": []}
-        # Primary: ~/.claude/plugins/store (exact collect.py logic)
         store_dir = HOME / ".claude" / "plugins" / "store"
         cands = []
         for pat in ("usage-band_*.json", "token-weather-usage_inline-*.json"):
@@ -491,7 +913,6 @@ class AICollector:
                 out["captured_at"] = int(hint / 1000) if (hint and hint > 1e12) else int(os.path.getmtime(f))
                 return out
 
-        # Fallback: Local Claude-Data plan-usage-history.json (discovered on this PC)
         hist_files = sorted(
             glob.glob(str(HOME / "AppData" / "Local" / "Claude-Data" / "*" / "plan-usage-history.json")),
             key=os.path.getmtime,
@@ -510,7 +931,6 @@ class AICollector:
                 u = last["u"]
                 if "fh" in u:
                     fh_val = _num(u.get("fh"), 0.0) or 0.0
-                    # If snapshot is older than 5 hours, note cached status
                     out["windows"].append({
                         "key": "five_hour",
                         "label": "5H",
@@ -538,7 +958,6 @@ class AICollector:
         out["note"] = "未检测到 Claude 额度快照"
         return out
 
-    # --- 4. Antigravity (ContextMeter accounts_v1.json) ---
     def _quota_antigravity(self, card: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {"ok": False, "plan": "Google AI Pro", "windows": []}
         p = HOME / "AppData" / "Local" / "AntigravityContextMeter" / "accounts_v1.json"
@@ -579,7 +998,6 @@ class AICollector:
                     "used_percent": used,
                     "resets_at": int(ra / 1000) if ra else None,
                 })
-            # Keep 5H before 7D for visual consistency across all 4 cards
             order = {"five_hour": 0, "seven_day": 1}
             out["windows"].sort(key=lambda x: order.get(x["key"], 9))
             fa = _num(qs.get("fetchedAtMs"))
@@ -590,77 +1008,852 @@ class AICollector:
         return out
 
     # ------------------------------------------------------------------
-    # Real-time working status engine (processes + active session files)
+    # Cached path discovery & process scan (minimizes disk & CPU usage)
     # ------------------------------------------------------------------
-    def _poll_live_statuses(self, now: float) -> dict[str, dict[str, Any]]:
-        active_win = float(self.cfg.get("active_window_sec", 25))
-        recent_win = float(self.cfg.get("recent_window_sec", 240))
-        titles = _enum_window_titles()
+    def _refresh_discovery_if_due(self, now: float) -> None:
+        if now - self._last_discovery < 15.0 and self._discovered_paths:
+            return
+        self._last_discovery = now
+        _, dsh_p = _discover_newest_dsh_session()
+        _, cx_p = _discover_newest_codex_session()
+        _, cl_jl, _, cl_meta = _discover_newest_claude_files()
+        _, ag_tr, ag_cid = _discover_newest_antigravity_transcript()
+        self._discovered_paths = {
+            "dsh": dsh_p,
+            "codex": cx_p,
+            "claude_jl": cl_jl,
+            "claude_meta": cl_meta,
+            "ag_tr": ag_tr,
+            "ag_cid": ag_cid,
+        }
 
-        procs: dict[str, list[tuple[int, str]]] = {"dsh": [], "codex": [], "claude": [], "antigravity": []}
+    def _refresh_procs_if_due(self, now: float) -> dict[str, list[tuple[int, str]]]:
+        if now - self._last_proc_scan < 6.0:
+            return self._cached_procs
+        self._last_proc_scan = now
+
+        raw_pids: dict[str, list[int]] = {"dsh": [], "codex": [], "claude": [], "antigravity": []}
         try:
             for p in psutil.process_iter(["pid", "name"]):
                 name = (p.info.get("name") or "").lower()
                 pid = int(p.info.get("pid") or 0)
-                title = titles.get(pid, "")
+                if not pid:
+                    continue
                 if name in ("deepseek harness.exe", "dsh.exe") or name.startswith("dsh-"):
-                    procs["dsh"].append((pid, title))
+                    raw_pids["dsh"].append(pid)
                 elif name == "codex.exe" or name.startswith("codex-"):
-                    procs["codex"].append((pid, title))
+                    raw_pids["codex"].append(pid)
                 elif name == "claude.exe":
-                    procs["claude"].append((pid, title))
+                    raw_pids["claude"].append(pid)
                 elif name == "antigravity.exe":
-                    procs["antigravity"].append((pid, title))
+                    raw_pids["antigravity"].append(pid)
         except Exception:
             pass
 
-        session_globs = {
-            "dsh": [
-                str(HOME / ".dsh" / "sessions" / "**" / "session*.jsonl*"),
-                str(HOME / ".dsh" / "dsh-usage" / "usage-ledger.json"),
-            ],
-            "codex": [
-                str(HOME / ".codex" / "sessions" / "**" / "rollout-*.jsonl"),
-            ],
-            "claude": [
-                str(HOME / ".claude" / "projects" / "**" / "*.jsonl"),
-                str(HOME / "AppData" / "Local" / "Claude-Data" / "*" / "claude-code-sessions" / "**" / "*.json"),
-                str(HOME / "AppData" / "Local" / "Claude-Data" / "*" / "local-agent-mode-sessions" / "**" / "*.jsonl"),
-            ],
-            "antigravity": [
-                str(HOME / ".gemini" / "antigravity" / "brain" / "*" / ".system_generated" / "logs" / "transcript.jsonl"),
-                str(HOME / "AppData" / "Local" / "AntigravityContextMeter" / "task_quota_history_v1.json"),
-            ],
+        any_running = any(raw_pids.values())
+        titles = _enum_window_titles() if any_running else {}
+        self._cached_procs = {
+            k: [(pid, titles.get(pid, "")) for pid in pids]
+            for k, pids in raw_pids.items()
+        }
+        return self._cached_procs
+
+    def _cached_parse(self, cache_key: str, path: str, parser) -> dict[str, Any]:
+        if not path:
+            return {}
+        try:
+            st = os.stat(path)
+            sig = (path, st.st_mtime, st.st_size)
+        except OSError:
+            return {}
+        hit = self._session_cache.get(cache_key)
+        if hit and hit[0] == sig:
+            return hit[1]
+        res = parser(path)
+        self._session_cache[cache_key] = (sig, res)
+        return res
+
+    @staticmethod
+    def _format_tool_action(name: str, args: dict[str, Any]) -> str:
+        if not name or name in ("update_focus", "update_steps"):
+            return ""
+        summary = _parse_arg_value(args.get("toolSummary") or args.get("description"))
+        if isinstance(summary, str) and summary.strip():
+            return _clean_text(summary, 60)
+        verb = _TOOL_NAME_CN.get(name, name)
+        path_val = _parse_arg_value(args.get("Path") or args.get("file_path") or args.get("path"))
+        if isinstance(path_val, str) and path_val.strip():
+            base = os.path.basename(path_val.strip().rstrip("\\/"))
+            if base:
+                return f"{verb} {base}"
+        cmd = _parse_arg_value(args.get("CommandLine") or args.get("command"))
+        if isinstance(cmd, str) and cmd.strip():
+            return f"{verb}: {_clean_text(cmd, 42)}"
+        role = _parse_arg_value(args.get("Role"))
+        if isinstance(role, str) and role.strip():
+            return f"{verb} ({role.strip()})"
+        return verb
+
+    # ------------------------------------------------------------------
+    # Per-platform activity, question-waiting & working status extractors
+    # ------------------------------------------------------------------
+    def _read_antigravity_db_cached(self) -> dict[str, Any]:
+        db_path = HOME / ".gemini" / "antigravity" / "conversation_summaries.db"
+        if not db_path.is_file():
+            return {}
+        wal_path = HOME / ".gemini" / "antigravity" / "conversation_summaries.db-wal"
+        try:
+            st1 = os.stat(db_path)
+            st2 = os.stat(wal_path) if wal_path.is_file() else None
+            sig = (st1.st_mtime, st1.st_size, st2.st_mtime if st2 else 0.0, st2.st_size if st2 else 0)
+        except OSError:
+            return self._ag_db_cache
+        if sig == self._ag_db_sig and self._ag_db_cache:
+            return self._ag_db_cache
+
+        running_rows: list[tuple[str, str, float]] = []
+        waiting_rows: list[tuple[str, str, float]] = []
+        latest_cid, latest_title, latest_ts = "", "", 0.0
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.35)
+            try:
+                rows = con.execute(
+                    "SELECT conversation_id, title, status, not_fully_idle, last_modified_time "
+                    "FROM conversation_summaries "
+                    "WHERE IFNULL(nesting_depth, 0) = 0 AND IFNULL(killed, 0) = 0 "
+                    "ORDER BY last_modified_time DESC LIMIT 8"
+                ).fetchall()
+            finally:
+                con.close()
+            for cid, title, status, nfi, lmt in rows:
+                ts = _iso_to_epoch_float(lmt) or 0.0
+                t_clean = str(title or "").strip()
+                st_up = str(status or "").upper()
+                if ts > latest_ts:
+                    latest_ts = ts
+                    latest_cid = str(cid or "")
+                    latest_title = t_clean
+                if any(k in st_up for k in ("WAIT", "CONFIRM", "APPROVAL")):
+                    waiting_rows.append((str(cid or ""), t_clean, ts))
+                elif st_up == "CASCADE_RUN_STATUS_RUNNING" or int(nfi or 0) == 1:
+                    running_rows.append((str(cid or ""), t_clean, ts))
+        except Exception:
+            return self._ag_db_cache
+
+        res = {
+            "running_rows": running_rows,
+            "waiting_rows": waiting_rows,
+            "latest_cid": latest_cid,
+            "latest_title": latest_title,
+            "latest_ts": latest_ts,
+        }
+        self._ag_db_sig = sig
+        self._ag_db_cache = res
+        return res
+
+    def _inspect_antigravity(
+        self, now: float, running: bool, win_title: str, active_win: float, wait_win: float
+    ) -> dict[str, Any]:
+        db = self._read_antigravity_db_cached()
+        running_rows = db.get("running_rows") or []
+        waiting_rows = db.get("waiting_rows") or []
+        db_latest_cid = db.get("latest_cid") or ""
+        db_latest_title = db.get("latest_title") or ""
+        db_latest_ts = float(db.get("latest_ts") or 0.0)
+
+        tr_path = self._discovered_paths.get("ag_tr", "")
+        tr_cid = self._discovered_paths.get("ag_cid", "")
+        tr_mt = _stat_mtime(tr_path)
+        last_ts = max(db_latest_ts, tr_mt)
+
+        target_cid, target_title = "", ""
+        db_is_running = False
+        db_is_waiting = False
+        if waiting_rows:
+            target_cid, target_title, wts = waiting_rows[0]
+            last_ts = max(last_ts, wts)
+            db_is_waiting = True
+        elif running_rows:
+            target_cid, target_title, rts = running_rows[0]
+            last_ts = max(last_ts, rts)
+            db_is_running = True
+        elif db_latest_cid and db_latest_ts >= tr_mt:
+            target_cid, target_title = db_latest_cid, db_latest_title
+        elif tr_cid:
+            target_cid = tr_cid
+            target_title = db_latest_title if tr_cid == db_latest_cid else ""
+
+        target_tr = (
+            str(HOME / ".gemini" / "antigravity" / "brain" / target_cid / ".system_generated" / "logs" / "transcript.jsonl")
+            if target_cid else tr_path
+        )
+        if target_tr and not os.path.isfile(target_tr):
+            target_tr = tr_path
+
+        parsed = self._cached_parse("antigravity", target_tr, self._parse_antigravity_transcript)
+        last_ts = max(last_ts, _stat_mtime(target_tr))
+        age = (now - last_ts) if last_ts > 0 else 1e9
+
+        title = target_title or win_title
+        explicit_wait = bool(parsed.get("explicit_waiting")) or db_is_waiting
+        turn_in_progress = bool(parsed.get("turn_in_progress"))
+        final_question = str(parsed.get("final_question") or "")
+
+        # Priority 1: Waiting for user input (explicit ask/approval OR recent finished turn asking a question)
+        waiting = False
+        question_text = ""
+        if explicit_wait and (running or age <= wait_win):
+            waiting = True
+            q_body = parsed.get("explicit_question") or final_question or "等待你确认或回复"
+            question_text = _join_status_parts([f"【{title}】" if title else "", q_body])
+        elif (not db_is_running) and (not turn_in_progress) and final_question and running and age <= wait_win:
+            waiting = True
+            question_text = _join_status_parts([f"【{title}】" if title else "", final_question])
+
+        # Priority 2: Actively working
+        working = False
+        status_text = ""
+        if not waiting:
+            if db_is_running and running and age <= 300:
+                working = True
+            elif turn_in_progress and running and age <= 150:
+                working = True
+            elif turn_in_progress and age <= active_win:
+                working = True
+
+            if working:
+                parts: list[str] = []
+                if len(running_rows) > 1:
+                    parts.append(f"[{len(running_rows)}个会话并行]")
+                if title:
+                    parts.append(f"【{title}】")
+                if parsed.get("step"):
+                    parts.append(parsed["step"])
+                if parsed.get("report"):
+                    parts.append(parsed["report"])
+                if parsed.get("focus"):
+                    parts.append(parsed["focus"])
+                if parsed.get("action"):
+                    parts.append(parsed["action"])
+                if not any((parsed.get("step"), parsed.get("report"), parsed.get("focus"), parsed.get("action"))) and parsed.get("thinking"):
+                    parts.append(parsed["thinking"])
+                status_text = _join_status_parts(parts) or (f"【{title}】正在执行任务" if title else "正在处理任务")
+
+        return {
+            "last_ts": last_ts if last_ts > 0 else None,
+            "waiting": waiting,
+            "question_text": question_text,
+            "working": working,
+            "session_title": title,
+            "status_text": status_text,
+        }
+
+    @classmethod
+    def _parse_antigravity_transcript(cls, path: str) -> dict[str, Any]:
+        rows = _read_jsonl_tail(path, max_bytes=163840, max_lines=90)
+        if not rows:
+            return {}
+        last = rows[-1]
+        last_type = last.get("type")
+        last_status = str(last.get("status") or "").upper()
+        last_has_tc = bool(last.get("tool_calls"))
+        turn_in_progress = not (last_type == "PLANNER_RESPONSE" and last_status == "DONE" and not last_has_tc)
+
+        turn_start = 0
+        for idx in range(len(rows) - 1, -1, -1):
+            if rows[idx].get("type") == "USER_INPUT":
+                turn_start = idx + 1
+                break
+        turn_rows = rows[turn_start:] if turn_start < len(rows) else rows[-15:]
+
+        explicit_waiting = any(k in last_status for k in ("WAIT", "PENDING", "APPROVAL"))
+        explicit_question = ""
+        final_question = ""
+
+        # Check if completed turn's final response asks user a question
+        if not turn_in_progress and last_type == "PLANNER_RESPONSE" and last.get("content"):
+            final_question = _extract_user_question(last.get("content"))
+
+        # Check if latest planner tool call is asking user or requesting feedback (and still open)
+        if turn_in_progress:
+            for r in reversed(turn_rows):
+                if r.get("type") == "PLANNER_RESPONSE" and isinstance(r.get("tool_calls"), list):
+                    for tc in reversed(r["tool_calls"]):
+                        if not isinstance(tc, dict):
+                            continue
+                        tname = str(tc.get("name") or "").lower()
+                        targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                        if tname in _ASK_TOOL_NAMES:
+                            explicit_waiting = True
+                            explicit_question = _extract_ask_tool_question(targs)
+                            break
+                        if tname in ("write_file", "edit_file"):
+                            am = _parse_arg_value(targs.get("ArtifactMetadata"))
+                            if isinstance(am, dict) and am.get("RequestFeedback"):
+                                explicit_waiting = True
+                                explicit_question = _clean_text(am.get("Summary") or "方案文档已生成，等待你确认继续", 100)
+                                break
+                    break
+
+        focus = ""
+        step_str = ""
+        report = ""
+        action = ""
+        thinking = ""
+        for r in reversed(turn_rows):
+            if r.get("type") != "PLANNER_RESPONSE":
+                continue
+            if not report and r.get("content"):
+                report = _clean_text(r.get("content"), 90)
+            if not thinking and r.get("thinking"):
+                thinking = _clean_text(r.get("thinking"), 80)
+            tcs = r.get("tool_calls") or []
+            if isinstance(tcs, list):
+                for tc in reversed(tcs):
+                    if not isinstance(tc, dict):
+                        continue
+                    tname = str(tc.get("name") or "")
+                    targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                    if tname == "update_focus" and not focus:
+                        fv = _parse_arg_value(targs.get("focus"))
+                        if isinstance(fv, str) and fv.strip():
+                            focus = _clean_text(fv, 70)
+                    elif tname == "update_steps" and not step_str:
+                        sv = _parse_arg_value(targs.get("steps"))
+                        if isinstance(sv, list) and sv:
+                            total = len(sv)
+                            done_cnt = sum(1 for x in sv if isinstance(x, dict) and x.get("status") == "done")
+                            active_titles = [
+                                str(x.get("title") or "").strip()
+                                for x in sv
+                                if isinstance(x, dict) and x.get("status") == "in_progress" and x.get("title")
+                            ]
+                            if active_titles:
+                                step_str = f"步骤 {min(done_cnt + 1, total)}/{total}: {active_titles[0]}"
+                    elif not action and tname not in ("update_focus", "update_steps"):
+                        action = cls._format_tool_action(tname, targs)
+            if focus and step_str and report and action:
+                break
+
+        return {
+            "turn_in_progress": turn_in_progress,
+            "explicit_waiting": explicit_waiting,
+            "explicit_question": explicit_question,
+            "final_question": final_question,
+            "focus": focus,
+            "step": step_str,
+            "report": report,
+            "action": action,
+            "thinking": thinking,
+        }
+
+    # --- DSH ---
+    def _inspect_dsh(
+        self, now: float, running: bool, win_title: str, active_win: float, wait_win: float
+    ) -> dict[str, Any]:
+        sess_path = self._discovered_paths.get("dsh", "")
+        sess_mt = _stat_mtime(sess_path)
+        ledger_mt = _stat_mtime(str(HOME / ".dsh" / "dsh-usage" / "usage-ledger.json"))
+        last_ts = max(sess_mt, ledger_mt)
+        age = (now - last_ts) if last_ts > 0 else 1e9
+
+        parsed: dict[str, Any] = {}
+        if sess_path and (age <= max(wait_win, 600) or "dsh" not in self._session_cache):
+            parsed = self._cached_parse("dsh", sess_path, self._parse_dsh_session)
+
+        title = win_title or parsed.get("project") or ""
+        turn_in_progress = bool(parsed.get("turn_in_progress"))
+        explicit_wait = bool(parsed.get("explicit_waiting"))
+        final_question = str(parsed.get("final_question") or "")
+
+        waiting = False
+        question_text = ""
+        if explicit_wait and (running or age <= wait_win):
+            waiting = True
+            question_text = _join_status_parts([f"【{title}】" if title else "", parsed.get("explicit_question") or "等待你的确认或回复"])
+        elif (not turn_in_progress) and final_question and running and age <= wait_win:
+            waiting = True
+            question_text = _join_status_parts([f"【{title}】" if title else "", final_question])
+
+        working = False
+        status_text = ""
+        if not waiting:
+            if turn_in_progress and running and age <= 120:
+                working = True
+            elif turn_in_progress and age <= active_win:
+                working = True
+            elif not parsed and running and age <= active_win:
+                working = True
+            if working:
+                parts: list[str] = []
+                if title:
+                    parts.append(f"【{title}】")
+                if parsed.get("report"):
+                    parts.append(parsed["report"])
+                if parsed.get("action"):
+                    parts.append(parsed["action"])
+                if not parsed.get("report") and parsed.get("reasoning"):
+                    parts.append(parsed["reasoning"])
+                status_text = _join_status_parts(parts) or (f"【{title}】正在执行任务" if title else "正在执行任务")
+
+        return {
+            "last_ts": last_ts if last_ts > 0 else None,
+            "waiting": waiting,
+            "question_text": question_text,
+            "working": working,
+            "session_title": title,
+            "status_text": status_text,
+        }
+
+    @classmethod
+    def _parse_dsh_session(cls, path: str) -> dict[str, Any]:
+        raw_lines: list[str] = []
+        if path.endswith(".zstd"):
+            if _zstd is None:
+                return {}
+            buf = bytearray()
+            try:
+                dctx = _zstd.ZstdDecompressor()
+                with open(path, "rb") as fh:
+                    with dctx.stream_reader(fh) as reader:
+                        while len(buf) < 16 * 1024 * 1024:
+                            chunk = reader.read(131072)
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                raw_lines = buf.decode("utf-8", errors="replace").splitlines()
+            except Exception:
+                if buf:
+                    raw_lines = buf.decode("utf-8", errors="replace").splitlines()
+                else:
+                    return {}
+        else:
+            try:
+                with open(path, "rb") as fh:
+                    first = fh.readline(16384).decode("utf-8", errors="replace")
+                    fh.seek(0, 2)
+                    size = fh.tell()
+                    fh.seek(max(0, size - 131072))
+                    tail = fh.read().decode("utf-8", errors="replace").splitlines()
+                raw_lines = ([first] if first else []) + tail
+            except OSError:
+                return {}
+
+        if not raw_lines:
+            return {}
+
+        project = ""
+        try:
+            head = json.loads(raw_lines[0])
+            cwd = head.get("cwd") or ""
+            if cwd:
+                project = os.path.basename(str(cwd).rstrip("\\/"))
+        except Exception:
+            pass
+
+        tail_objs: list[dict[str, Any]] = []
+        for ln in raw_lines[-60:]:
+            try:
+                obj = json.loads(ln)
+                if isinstance(obj, dict):
+                    tail_objs.append(obj)
+            except Exception:
+                continue
+        if not tail_objs:
+            return {"project": project}
+
+        last_obj = tail_objs[-1]
+        last_type = str(last_obj.get("type") or "")
+        turn_in_progress = last_type not in ("turn/end", "session/end", "session")
+
+        explicit_waiting = any(k in last_type.lower() for k in ("approval", "question", "ask"))
+        explicit_question = ""
+        if explicit_waiting:
+            d = last_obj.get("data") if isinstance(last_obj.get("data"), dict) else {}
+            explicit_question = _clean_text(d.get("question") or d.get("prompt") or d.get("command") or "等待你的权限确认或回复", 100)
+
+        turn_start = 0
+        for i in range(len(tail_objs) - 1, -1, -1):
+            if tail_objs[i].get("type") in ("turn/end", "user/message"):
+                turn_start = i + 1 if tail_objs[i].get("type") == "turn/end" else i
+                break
+        turn_objs = tail_objs[turn_start:] if turn_in_progress else tail_objs[-20:]
+
+        report = ""
+        raw_final_text = ""
+        reasoning = ""
+        action = ""
+        for o in reversed(turn_objs):
+            ot = o.get("type")
+            data = o.get("data") if isinstance(o.get("data"), dict) else {}
+            if ot == "assistant/message":
+                blocks = ((data.get("message") or {}).get("content")) or []
+                if isinstance(blocks, list):
+                    for b in reversed(blocks):
+                        if not isinstance(b, dict):
+                            continue
+                        bt = b.get("type")
+                        if bt == "text" and not raw_final_text and b.get("text"):
+                            raw_final_text = str(b.get("text"))
+                            report = _clean_text(raw_final_text, 90)
+                        elif bt == "reasoning" and not reasoning and b.get("text"):
+                            reasoning = _clean_text(b.get("text"), 80)
+            elif ot in ("tool/ptc-dispatch-start", "tool/call"):
+                tname = str(data.get("name") or "")
+                targs = data.get("arguments") or {}
+                if isinstance(targs, str):
+                    try:
+                        targs = json.loads(targs)
+                    except Exception:
+                        targs = {}
+                if turn_in_progress and tname.lower() in _ASK_TOOL_NAMES and not explicit_waiting:
+                    explicit_waiting = True
+                    explicit_question = _extract_ask_tool_question(targs if isinstance(targs, dict) else {})
+                if not action and isinstance(targs, dict):
+                    action = cls._format_tool_action(tname, targs)
+            if raw_final_text and action:
+                break
+
+        final_question = _extract_user_question(raw_final_text) if (not turn_in_progress and raw_final_text) else ""
+        return {
+            "project": project,
+            "turn_in_progress": turn_in_progress,
+            "explicit_waiting": explicit_waiting,
+            "explicit_question": explicit_question,
+            "final_question": final_question,
+            "report": report,
+            "reasoning": reasoning,
+            "action": action,
+        }
+
+    # --- Codex ---
+    def _inspect_codex(
+        self, now: float, running: bool, win_title: str, active_win: float, wait_win: float
+    ) -> dict[str, Any]:
+        sess_path = self._discovered_paths.get("codex", "")
+        last_ts = _stat_mtime(sess_path)
+        age = (now - last_ts) if last_ts > 0 else 1e9
+
+        parsed = self._cached_parse("codex", sess_path, self._parse_codex_session) if sess_path else {}
+        title = win_title or parsed.get("project") or ""
+        turn_in_progress = bool(parsed.get("turn_in_progress"))
+        explicit_wait = bool(parsed.get("explicit_waiting"))
+        final_question = str(parsed.get("final_question") or "")
+
+        waiting = False
+        question_text = ""
+        if explicit_wait and (running or age <= wait_win):
+            waiting = True
+            question_text = _join_status_parts([f"【{title}】" if title else "", parsed.get("explicit_question") or "等待你的确认或回复"])
+        elif (not turn_in_progress) and final_question and running and age <= wait_win:
+            waiting = True
+            question_text = _join_status_parts([f"【{title}】" if title else "", final_question])
+
+        working = False
+        status_text = ""
+        if not waiting:
+            if turn_in_progress and running and age <= 150:
+                working = True
+            elif turn_in_progress and age <= active_win:
+                working = True
+            elif not parsed and running and age <= active_win:
+                working = True
+            if working:
+                parts: list[str] = []
+                if title:
+                    parts.append(f"【{title}】")
+                if parsed.get("report"):
+                    parts.append(parsed["report"])
+                if parsed.get("action"):
+                    parts.append(parsed["action"])
+                status_text = _join_status_parts(parts) or (f"【{title}】正在执行任务" if title else "正在执行任务")
+
+        return {
+            "last_ts": last_ts if last_ts > 0 else None,
+            "waiting": waiting,
+            "question_text": question_text,
+            "working": working,
+            "session_title": title,
+            "status_text": status_text,
+        }
+
+    @classmethod
+    def _parse_codex_session(cls, path: str) -> dict[str, Any]:
+        head = _read_first_jsonl_line(path)
+        project = ""
+        hp = head.get("payload") if isinstance(head.get("payload"), dict) else {}
+        cwd = hp.get("cwd") or ""
+        if cwd:
+            project = os.path.basename(str(cwd).rstrip("\\/"))
+
+        rows = _read_jsonl_tail(path, max_bytes=163840, max_lines=100)
+        if not rows:
+            return {"project": project}
+
+        turn_in_progress = False
+        saw_turn_marker = False
+        turn_start = 0
+        for idx, r in enumerate(rows):
+            p = r.get("payload") or {}
+            if not isinstance(p, dict):
+                continue
+            pt = p.get("type")
+            if pt == "task_started":
+                turn_in_progress = True
+                saw_turn_marker = True
+                turn_start = idx
+            elif pt in ("task_complete", "turn_aborted"):
+                turn_in_progress = False
+                saw_turn_marker = True
+                turn_start = idx
+            elif r.get("type") == "turn_context" and p.get("cwd") and not project:
+                project = os.path.basename(str(p["cwd"]).rstrip("\\/"))
+
+        if not saw_turn_marker and rows:
+            last_p = rows[-1].get("payload") or {}
+            last_pt = last_p.get("type") if isinstance(last_p, dict) else ""
+            if last_pt == "item_completed" and (last_p.get("item") or {}).get("type") == "AgentMessage":
+                turn_in_progress = False
+            elif last_pt not in ("task_complete", "turn_aborted"):
+                turn_in_progress = True
+
+        # Check explicit approval / user-input events at tail
+        explicit_waiting = False
+        explicit_question = ""
+        last_p = rows[-1].get("payload") if isinstance(rows[-1].get("payload"), dict) else {}
+        last_pt = str(last_p.get("type") or "").lower()
+        if any(k in last_pt for k in ("approval_request", "request_user_input")):
+            explicit_waiting = True
+            explicit_question = _clean_text(last_p.get("reason") or last_p.get("question") or last_p.get("command") or "等待你的确认或授权", 100)
+
+        scan_rows = rows[turn_start:] if turn_in_progress else rows[-30:]
+        report = ""
+        raw_agent_msg = ""
+        action = ""
+        for r in reversed(scan_rows):
+            p = r.get("payload") or {}
+            if not isinstance(p, dict):
+                continue
+            pt = p.get("type")
+            if pt == "item_completed":
+                it = p.get("item") or {}
+                if not isinstance(it, dict):
+                    continue
+                itype = it.get("type")
+                if itype == "AgentMessage" and not raw_agent_msg:
+                    for c in it.get("content") or []:
+                        if isinstance(c, dict) and c.get("text"):
+                            raw_agent_msg = str(c["text"])
+                            report = _clean_text(raw_agent_msg, 90)
+                            break
+                elif itype == "Reasoning" and not report:
+                    st = it.get("summary_text") or []
+                    if isinstance(st, list) and st:
+                        report = _clean_text(" ".join(str(x) for x in st), 85)
+                elif itype == "CommandExecution" and not action:
+                    cmd = it.get("command")
+                    if isinstance(cmd, list) and cmd:
+                        cmd_str = str(cmd[-1]) if len(cmd) >= 2 else str(cmd[0])
+                        action = f"执行命令: {_clean_text(cmd_str, 46)}"
+                    elif isinstance(cmd, str) and cmd.strip():
+                        action = f"执行命令: {_clean_text(cmd, 46)}"
+            elif pt == "agent_message" and not raw_agent_msg and p.get("message"):
+                raw_agent_msg = str(p.get("message"))
+                report = _clean_text(raw_agent_msg, 90)
+            elif pt == "agent_reasoning" and not report and p.get("text"):
+                report = _clean_text(p.get("text"), 85)
+            elif pt in ("function_call", "custom_tool_call"):
+                fname = str(p.get("name") or "")
+                if turn_in_progress and fname.lower() in _ASK_TOOL_NAMES and not explicit_waiting:
+                    explicit_waiting = True
+                    fargs = _parse_arg_value(p.get("arguments"))
+                    explicit_question = _extract_ask_tool_question(fargs if isinstance(fargs, dict) else {})
+                if not action and fname:
+                    action = cls._format_tool_action(fname, {})
+            if raw_agent_msg and action:
+                break
+
+        final_question = _extract_user_question(raw_agent_msg) if (not turn_in_progress and raw_agent_msg) else ""
+        return {
+            "project": project,
+            "turn_in_progress": turn_in_progress,
+            "explicit_waiting": explicit_waiting,
+            "explicit_question": explicit_question,
+            "final_question": final_question,
+            "report": report,
+            "action": action,
+        }
+
+    # --- Claude ---
+    def _inspect_claude(
+        self, now: float, running: bool, win_title: str, active_win: float, wait_win: float
+    ) -> dict[str, Any]:
+        jl_path = self._discovered_paths.get("claude_jl", "")
+        meta_path = self._discovered_paths.get("claude_meta", "")
+        jl_mt = _stat_mtime(jl_path)
+        meta_mt = _stat_mtime(meta_path)
+
+        meta_info = self._cached_parse("claude_meta", meta_path, self._parse_claude_meta) if meta_path else {}
+        jl_info = self._cached_parse("claude_jl", jl_path, self._parse_claude_jsonl) if jl_path else {}
+
+        last_ts = max(jl_mt, meta_mt, float(meta_info.get("last_activity_ts") or 0.0))
+        age = (now - last_ts) if last_ts > 0 else 1e9
+
+        title = meta_info.get("title") or win_title or jl_info.get("project") or meta_info.get("project") or ""
+        explicit_wait = bool(jl_info.get("explicit_waiting")) or bool(meta_info.get("awaiting_person"))
+        final_question = str(jl_info.get("final_question") or "")
+
+        waiting = False
+        question_text = ""
+        if explicit_wait and running and age <= wait_win:
+            waiting = True
+            q_body = jl_info.get("explicit_question") or final_question or "等待你的确认或回复"
+            question_text = _join_status_parts([f"【{title}】" if title else "", q_body])
+        elif (not jl_info.get("turn_in_progress")) and final_question and running and age <= wait_win:
+            waiting = True
+            question_text = _join_status_parts([f"【{title}】" if title else "", final_question])
+
+        working = False
+        status_text = ""
+        if not waiting:
+            if jl_path and jl_mt >= meta_mt and jl_info.get("turn_in_progress") and age <= (120 if running else active_win):
+                working = True
+            elif meta_info.get("turn_in_progress") and running and age <= 90:
+                working = True
+            elif running and age <= active_win:
+                working = True
+            if working:
+                parts: list[str] = []
+                if title:
+                    parts.append(f"【{title}】")
+                if jl_info.get("report"):
+                    parts.append(jl_info["report"])
+                if jl_info.get("action"):
+                    parts.append(jl_info["action"])
+                status_text = _join_status_parts(parts) or (f"【{title}】正在执行任务" if title else "正在执行任务")
+
+        return {
+            "last_ts": last_ts if last_ts > 0 else None,
+            "waiting": waiting,
+            "question_text": question_text,
+            "working": working,
+            "session_title": title,
+            "status_text": status_text,
+        }
+
+    @staticmethod
+    def _parse_claude_meta(path: str) -> dict[str, Any]:
+        try:
+            j = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return {}
+        la = _num(j.get("lastActivityAt"), 0.0) or 0.0
+        luf = _num(j.get("latestUserFrameAt"), 0.0) or 0.0
+        lte = _num(j.get("lastTurnEdgeAt"), 0.0) or 0.0
+        ts = la / 1000.0 if la > 1e12 else la
+        cwd = str(j.get("cwd") or "")
+        return {
+            "title": str(j.get("title") or "").strip(),
+            "project": os.path.basename(cwd.rstrip("\\/")) if cwd else "",
+            "last_activity_ts": ts,
+            "awaiting_person": bool(j.get("interruptedAwaitingPerson")),
+            "turn_in_progress": bool(luf > lte and not j.get("lastTurnCutShort")),
+        }
+
+    @classmethod
+    def _parse_claude_jsonl(cls, path: str) -> dict[str, Any]:
+        rows = _read_jsonl_tail(path, max_bytes=131072, max_lines=60)
+        if not rows:
+            return {}
+        last = rows[-1]
+        last_msg = last.get("message") if isinstance(last.get("message"), dict) else {}
+        stop_reason = last_msg.get("stop_reason")
+        turn_in_progress = not (last.get("type") == "assistant" and stop_reason == "end_turn")
+
+        project = ""
+        report = ""
+        raw_text = ""
+        action = ""
+        explicit_waiting = False
+        explicit_question = ""
+        for r in reversed(rows):
+            if not project and r.get("cwd"):
+                project = os.path.basename(str(r["cwd"]).rstrip("\\/"))
+            msg = r.get("message") if isinstance(r.get("message"), dict) else {}
+            content = msg.get("content")
+            if msg.get("role") == "assistant" and isinstance(content, list):
+                for b in reversed(content):
+                    if not isinstance(b, dict):
+                        continue
+                    bt = b.get("type")
+                    if bt == "text" and not raw_text and b.get("text"):
+                        raw_text = str(b["text"])
+                        report = _clean_text(raw_text, 90)
+                    elif bt == "tool_use":
+                        tname = str(b.get("name") or "")
+                        inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                        if turn_in_progress and tname.lower() in _ASK_TOOL_NAMES and not explicit_waiting:
+                            explicit_waiting = True
+                            explicit_question = _extract_ask_tool_question(inp)
+                        if not action:
+                            action = cls._format_tool_action(tname, inp)
+            if raw_text and action:
+                break
+
+        final_question = _extract_user_question(raw_text) if (not turn_in_progress and raw_text) else ""
+        return {
+            "project": project,
+            "turn_in_progress": turn_in_progress,
+            "explicit_waiting": explicit_waiting,
+            "explicit_question": explicit_question,
+            "final_question": final_question,
+            "report": report,
+            "action": action,
+        }
+
+    # ------------------------------------------------------------------
+    # Unified 5-state live polling
+    # ------------------------------------------------------------------
+    def _poll_live_statuses(self, now: float) -> dict[str, dict[str, Any]]:
+        active_win = float(self.cfg.get("active_window_sec", 25))
+        recent_win = float(self.cfg.get("recent_window_sec", 240))
+        wait_win = float(self.cfg.get("waiting_window_sec", 1800))
+
+        self._refresh_discovery_if_due(now)
+        procs = self._refresh_procs_if_due(now)
+
+        inspectors = {
+            "dsh": self._inspect_dsh,
+            "codex": self._inspect_codex,
+            "claude": self._inspect_claude,
+            "antigravity": self._inspect_antigravity,
         }
 
         result: dict[str, dict[str, Any]] = {}
         for key in ("dsh", "codex", "claude", "antigravity"):
             plist = procs[key]
             running = len(plist) > 0
-            last_mt, _ = _newest_mtime(session_globs[key])
-            age = (now - last_mt) if last_mt > 0 else 1e9
-
-            # Pick cleanest non-empty window title
             win_title = next((t for _, t in plist if t), "")
-            for suffix in (" — DeepSeek Harness", " - Antigravity", " — Antigravity", " - Claude"):
+            for suffix in (" — DeepSeek Harness", " - DeepSeek Harness", " - Antigravity", " — Antigravity", " - Claude", " — Claude", " - Codex"):
                 if win_title.endswith(suffix):
                     win_title = win_title[: -len(suffix)].strip()
 
-            if age <= active_win and running:
-                state, state_label = "working", "工作中"
-                state_cn = "正在执行"
+            info = inspectors[key](now, running, win_title, active_win, wait_win)
+            last_ts = info.get("last_ts")
+            age = (now - last_ts) if last_ts else 1e9
+            is_waiting = bool(info.get("waiting"))
+            is_working = bool(info.get("working"))
+
+            if is_waiting:
+                state, state_label, state_cn = "waiting", "待回复", "等待用户确认"
+            elif is_working:
+                state, state_label, state_cn = "working", "工作中", "正在执行"
             elif age <= recent_win and running:
-                state, state_label = "recent", "刚活跃"
-                state_cn = "近期活跃"
+                state, state_label, state_cn = "recent", "刚活跃", "近期活跃"
             elif running:
-                state, state_label = "idle", "待机中"
-                state_cn = "后台待机"
-            elif age <= active_win:
-                state, state_label = "working", "工作中"
-                state_cn = "命令行运行"
+                state, state_label, state_cn = "idle", "待机中", "后台待机"
             else:
-                state, state_label = "offline", "未启动"
-                state_cn = "未启动"
+                state, state_label, state_cn = "offline", "未启动", "未启动"
 
             result[key] = {
                 "running": running,
@@ -668,7 +1861,12 @@ class AICollector:
                 "state": state,
                 "state_label": state_label,
                 "state_cn": state_cn,
-                "last_active_sec": int(age) if last_mt > 0 else None,
+                "last_active_ts": last_ts,
+                "last_active_sec": max(0, int(age)) if last_ts else None,
+                "last_run_text": _format_last_run(last_ts, now),
+                "session_title": info.get("session_title") or "",
+                "status_text": info.get("status_text") if is_working else "",
+                "question_text": info.get("question_text") if is_waiting else "",
                 "window_title": win_title[:36],
             }
         return result
@@ -683,7 +1881,14 @@ class AICollector:
         agents = []
         for aid, name, subtitle, accent, icon in meta:
             q = self._quota_cache.get(aid) or {"ok": False, "windows": []}
-            st = statuses.get(aid) or {"state": "offline", "state_label": "OFFLINE", "state_cn": "未启动"}
+            st = statuses.get(aid) or {
+                "state": "offline",
+                "state_label": "未启动",
+                "state_cn": "未启动",
+                "last_run_text": "暂无运行记录",
+                "status_text": "",
+                "question_text": "",
+            }
             windows = []
             for w in q.get("windows") or []:
                 windows.append({
@@ -694,7 +1899,6 @@ class AICollector:
                     "reset_left": _format_reset_left(w.get("resets_at"), now),
                     "exhausted": bool(w.get("exhausted")),
                 })
-            # Determine primary headline percentage (prefer 7D if 5H missing, else 5H + 7D both shown)
             primary_pct = None
             for w in windows:
                 if w["key"] == "five_hour" and w["used_percent"] is not None:
@@ -728,13 +1932,18 @@ class AICollector:
             "local_time": dt.datetime.now().strftime("%H:%M:%S"),
             "local_date": dt.datetime.now().strftime("%Y.%m.%d"),
             "quota_updated_at": int(now),
-            "summary": {"active_count": 2, "running_count": 3, "total": 4, "cpu_pct": 24, "ram_pct": 46},
+            "summary": {"active_count": 2, "waiting_count": 1, "running_count": 4, "total": 4, "cpu_pct": 18, "ram_pct": 44},
             "agents": [
                 {
                     "id": "dsh", "name": "DSH", "subtitle": "DeepSeek Harness", "accent": "#5B8CFF", "icon": "deepseek",
                     "plan": "OpenDesign Go", "quota_ok": True, "stale": False, "note": "", "primary_pct": 8.0,
-                    "state": "working", "state_label": "WORKING", "state_cn": "正在执行", "running": True,
-                    "proc_count": 8, "last_active_sec": 4, "window_title": "Antigravity 插件优化",
+                    "state": "working", "state_label": "工作中", "state_cn": "正在执行", "running": True,
+                    "proc_count": 8, "last_active_ts": now - 4, "last_active_sec": 4,
+                    "last_run_text": "最后运行 刚刚",
+                    "session_title": "插件性能优化",
+                    "status_text": "【插件性能优化】正在整理今日任务清单并验证接口返回格式 · 编辑 collector.py",
+                    "question_text": "",
+                    "window_title": "插件性能优化",
                     "windows": [
                         {"key": "five_hour", "label": "5H", "used_percent": 8.0, "resets_at": int(now + 10500), "reset_left": "2时55分", "exhausted": False},
                         {"key": "seven_day", "label": "7D", "used_percent": 76.5, "resets_at": int(now + 417000), "reset_left": "4天19时", "exhausted": False},
@@ -742,18 +1951,29 @@ class AICollector:
                 },
                 {
                     "id": "codex", "name": "CODEX", "subtitle": "OpenAI Codex", "accent": "#2AD1A3", "icon": "openai",
-                    "plan": "PROLITE", "quota_ok": True, "stale": False, "note": "额度待重置", "primary_pct": 100.0,
-                    "state": "idle", "state_label": "STANDBY", "state_cn": "后台待机", "running": True,
-                    "proc_count": 3, "last_active_sec": 3400, "window_title": "",
+                    "plan": "PROLITE", "quota_ok": True, "stale": False, "note": "", "primary_pct": 62.0,
+                    "state": "waiting", "state_label": "待回复", "state_cn": "等待用户确认", "running": True,
+                    "proc_count": 3, "last_active_ts": now - 45, "last_active_sec": 45,
+                    "last_run_text": "最后运行 45秒前",
+                    "session_title": "版本迁移方案",
+                    "status_text": "",
+                    "question_text": "【版本迁移方案】存量用户按哪条路线迁移？先做过渡版验证，还是直接切换新接口？",
+                    "window_title": "版本迁移方案",
                     "windows": [
-                        {"key": "seven_day", "label": "7D", "used_percent": 100.0, "resets_at": int(now + 102000), "reset_left": "1天4时", "exhausted": True},
+                        {"key": "five_hour", "label": "5H", "used_percent": 62.0, "resets_at": int(now + 8400), "reset_left": "2时20分", "exhausted": False},
+                        {"key": "seven_day", "label": "7D", "used_percent": 81.0, "resets_at": int(now + 102000), "reset_left": "1天4时", "exhausted": False},
                     ],
                 },
                 {
                     "id": "claude", "name": "CLAUDE", "subtitle": "Anthropic Claude", "accent": "#E88D5A", "icon": "anthropic",
                     "plan": "Claude Pro", "quota_ok": True, "stale": False, "note": "", "primary_pct": 18.0,
-                    "state": "recent", "state_label": "ACTIVE", "state_cn": "近期活跃", "running": True,
-                    "proc_count": 2, "last_active_sec": 74, "window_title": "MSFS 2024 航电插件开发",
+                    "state": "idle", "state_label": "待机中", "state_cn": "后台待机", "running": True,
+                    "proc_count": 2, "last_active_ts": now - 2280, "last_active_sec": 2280,
+                    "last_run_text": "最后运行 38分钟前",
+                    "session_title": "",
+                    "status_text": "",
+                    "question_text": "",
+                    "window_title": "",
                     "windows": [
                         {"key": "five_hour", "label": "5H", "used_percent": 18.0, "resets_at": int(now + 13200), "reset_left": "3时40分", "exhausted": False},
                         {"key": "seven_day", "label": "7D", "used_percent": 47.0, "resets_at": int(now + 240000), "reset_left": "2天18时", "exhausted": False},
@@ -762,8 +1982,13 @@ class AICollector:
                 {
                     "id": "antigravity", "name": "ANTIGRAVITY", "subtitle": "Google Gemini", "accent": "#A58BFF", "icon": "gemini",
                     "plan": "Google AI Pro", "quota_ok": True, "stale": False, "note": "", "primary_pct": 6.4,
-                    "state": "working", "state_label": "WORKING", "state_cn": "正在执行", "running": True,
-                    "proc_count": 10, "last_active_sec": 2, "window_title": "副屏主题排版优化",
+                    "state": "working", "state_label": "工作中", "state_cn": "正在执行", "running": True,
+                    "proc_count": 10, "last_active_ts": now - 2, "last_active_sec": 2,
+                    "last_run_text": "最后运行 刚刚",
+                    "session_title": "副屏主题排版优化",
+                    "status_text": "【副屏主题排版优化】步骤 4/6: 优化AI状态区分与低功耗渲染性能 · 编辑 ai.js",
+                    "question_text": "",
+                    "window_title": "副屏主题排版优化",
                     "windows": [
                         {"key": "five_hour", "label": "5H", "used_percent": 6.4, "resets_at": int(now + 15700), "reset_left": "4时21分", "exhausted": False},
                         {"key": "seven_day", "label": "7D", "used_percent": 12.7, "resets_at": int(now + 109000), "reset_left": "1天6时", "exhausted": False},

@@ -1,5 +1,7 @@
-# Personal local config overrides (never commit secrets or local paths)
+# Personal local config overrides & runtime state (never commit secrets or local paths)
 config.local.json
+.subscreen_state.json
+.subscreen_instance.json
 
 # Python bytecode & virtualenvs
 __pycache__/

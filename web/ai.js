@@ -2,9 +2,10 @@
   const qs = new URLSearchParams(window.location.search);
   let demoMode = qs.get("demo") === "1";
 
-  const THEME_KEY = "subscreen_color_theme_ai";
+  const THEME_KEY = "subscreen_color_theme";
   const SUN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
   const MOON_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+  const CLOCK_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
   function fitStage() {
     const stage = document.getElementById("stage");
@@ -14,7 +15,7 @@
   window.addEventListener("resize", fitStage);
   fitStage();
 
-  function applyColorTheme(mode) {
+  function applyColorTheme(mode, persistServer = false) {
     const m = mode === "light" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", m);
     try { localStorage.setItem(THEME_KEY, m); } catch (_) {}
@@ -22,24 +23,30 @@
     if (btn) {
       btn.innerHTML = m === "light" ? `${MOON_SVG}<span>暗黑</span>` : `${SUN_SVG}<span>米白</span>`;
     }
-    if (lastData) render(lastData);
+    if (persistServer) {
+      fetch("/api/state", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ color_mode: m }),
+      }).catch(() => {});
+    }
   }
 
   function initTheme() {
     const qTheme = qs.get("theme");
     if (qTheme === "light" || qTheme === "dark") {
-      applyColorTheme(qTheme);
+      applyColorTheme(qTheme, false);
       return;
     }
     let saved = "light";
     try { saved = localStorage.getItem(THEME_KEY) || "light"; } catch (_) {}
-    applyColorTheme(saved);
+    applyColorTheme(saved, false);
   }
 
-  window.setColorTheme = applyColorTheme;
+  window.setColorTheme = (mode) => applyColorTheme(mode, true);
   window.toggleColorTheme = () => {
     const cur = document.documentElement.getAttribute("data-theme");
-    applyColorTheme(cur === "light" ? "dark" : "light");
+    applyColorTheme(cur === "light" ? "dark" : "light", true);
   };
 
   window.setDemoMode = (enabled) => {
@@ -53,18 +60,55 @@
     const btn = document.getElementById("btn-autostart");
     if (!btn) return;
     btn.classList.toggle("on", autostartOn);
-    btn.innerHTML = autostartOn ? `<span class="dot ok" style="width:8px;height:8px;"></span><span>自启开</span>` : `<span>自启</span>`;
+    btn.innerHTML = autostartOn
+      ? `<span class="dot ok" style="width:8px;height:8px;"></span><span>自启开</span>`
+      : `<span>自启</span>`;
   };
 
-  async function loadAutostart() {
+  async function loadSharedState() {
     try {
-      const r = await fetch("/api/autostart?theme=ai", { cache: "no-store" });
+      const r = await fetch("/api/state", { cache: "no-store" });
       if (r.ok) {
         const d = await r.json();
-        window.syncAutostartUI(d.enabled);
+        window.syncAutostartUI(d.autostart);
+        if (!qs.get("theme") && (d.color_mode === "light" || d.color_mode === "dark")) {
+          applyColorTheme(d.color_mode, false);
+        }
       }
     } catch (_) {}
   }
+
+  async function triggerSwitch() {
+    const btn = document.getElementById("btn-switch");
+    if (btn) {
+      btn.disabled = true;
+      btn.querySelector("span").textContent = "切换中…";
+    }
+    try {
+      const r = await fetch("/api/switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target: "flight" }),
+      });
+      if (r.ok) {
+        const d = await r.json();
+        if (!d.host_switched) {
+          const curTheme = document.documentElement.getAttribute("data-theme") || "light";
+          window.location.href = `/flight.html?demo=${demoMode ? 1 : 0}&theme=${curTheme}`;
+        }
+      }
+    } catch (_) {
+      if (btn) {
+        btn.disabled = false;
+        btn.querySelector("span").textContent = "切模拟飞行";
+      }
+    }
+  }
+
+  document.getElementById("btn-switch").addEventListener("click", (e) => {
+    e.stopPropagation();
+    triggerSwitch();
+  });
 
   document.getElementById("btn-autostart").addEventListener("click", async (e) => {
     e.stopPropagation();
@@ -72,7 +116,7 @@
       const r = await fetch("/api/autostart", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ theme: "ai", enabled: !autostartOn }),
+        body: JSON.stringify({ enabled: !autostartOn }),
       });
       if (r.ok) {
         const d = await r.json();
@@ -104,6 +148,8 @@
       poll();
     } else if (e.key === "c" || e.key === "C") {
       window.toggleColorTheme();
+    } else if (e.key === "s" || e.key === "S") {
+      triggerSwitch();
     } else if (e.key === "F5") {
       e.preventDefault();
       fetch("/api/refresh").finally(poll);
@@ -132,6 +178,7 @@
   };
 
   const STATE_CN_BADGE = {
+    waiting: "待回复",
     working: "工作中",
     recent: "刚活跃",
     idle: "待机中",
@@ -145,15 +192,6 @@
     return ACCENT_VAR[aid] || "var(--cyan)";
   }
 
-  function fmtAge(sec) {
-    if (sec === null || sec === undefined) return "无记录";
-    if (sec < 15) return "刚刚活跃";
-    if (sec < 60) return `${sec}秒前`;
-    if (sec < 3600) return `${Math.floor(sec / 60)}分钟前`;
-    if (sec < 86400) return `${Math.floor(sec / 3600)}小时前`;
-    return `${Math.floor(sec / 86400)}天前`;
-  }
-
   function escapeHtml(s) {
     return String(s || "")
       .replace(/&/g, "&amp;")
@@ -162,19 +200,157 @@
       .replace(/"/g, "&quot;");
   }
 
-  const grid = document.getElementById("fleet-grid");
-  let lastData = null;
+  function setTextIfChanged(el, text) {
+    if (el && el.textContent !== text) el.textContent = text;
+  }
 
-  function renderAgentCard(a) {
+  const grid = document.getElementById("fleet-grid");
+  const cardMap = new Map();
+
+  function createCardShell(a) {
+    const accent = ACCENT_VAR[a.id] || "var(--cyan)";
+    const displayName =
+      a.id === "antigravity" ? "Antigravity" : a.id === "codex" ? "Codex" : a.id === "claude" ? "Claude" : "DSH";
+
+    const card = document.createElement("article");
+    card.className = "card agent-card state-offline";
+    card.dataset.agentId = a.id;
+    card.innerHTML = `
+      <div class="top-edge" style="background:linear-gradient(90deg, transparent, ${accent}, transparent);"></div>
+
+      <div class="card-head">
+        <div class="agent-id-wrap">
+          <div class="logo-well">${ICONS[a.icon] || ""}</div>
+          <div class="name-col">
+            <div class="agent-name">${escapeHtml(displayName)}</div>
+            <div class="agent-plan" data-role="plan"></div>
+          </div>
+        </div>
+        <div class="status-badge" data-role="badge">
+          <span class="dot" data-role="badge-dot"></span>
+          <span data-role="badge-text">待机中</span>
+        </div>
+      </div>
+
+      <div class="hero-row">
+        <div class="hero-left">
+          <div class="hero-pct num" data-role="hero-pct">--<small>%</small></div>
+          <div class="hero-caption" data-role="hero-caption">用量</div>
+        </div>
+        <div class="ask-beacon" data-role="ask-beacon">?</div>
+        <div class="eq-bars" data-role="eq">
+          <span></span><span></span><span></span><span></span>
+        </div>
+      </div>
+
+      <div class="windows-col" data-role="windows"></div>
+
+      <div class="card-foot" data-role="foot"></div>
+    `;
+    return card;
+  }
+
+  function mountTicker(foot, badgeHtml, text, askMode) {
+    const safeText = escapeHtml(text);
+    foot.innerHTML = `
+      ${badgeHtml}
+      <div class="ticker-viewport${askMode ? " ask-mode" : ""}">
+        <div class="ticker-track">
+          <span class="ticker-item">${safeText}</span>
+        </div>
+      </div>
+    `;
+
+    requestAnimationFrame(() => {
+      const vp = foot.querySelector(".ticker-viewport");
+      const track = foot.querySelector(".ticker-track");
+      const firstItem = foot.querySelector(".ticker-item");
+      if (!vp || !track || !firstItem) return;
+      const textWidth = firstItem.scrollWidth;
+      const viewWidth = vp.clientWidth;
+      if (textWidth > viewWidth + 4) {
+        const clone = document.createElement("span");
+        clone.className = "ticker-item";
+        clone.setAttribute("aria-hidden", "true");
+        clone.textContent = text;
+        track.appendChild(clone);
+        const loopPx = textWidth + 52;
+        const durSec = Math.max(8.0, Math.min(30, loopPx / 48));
+        // 12 FPS stepped marquee matches PSL8800 USB panel while slashing compositor CPU/GPU work ~5x
+        const steps = Math.max(20, Math.round(durSec * 12));
+        track.style.setProperty("--ticker-dur", `${durSec.toFixed(2)}s`);
+        track.style.setProperty("--ticker-steps", String(steps));
+        vp.classList.add("scrolling");
+      }
+    });
+  }
+
+  function updateCardFooter(card, a) {
+    const foot = card.querySelector('[data-role="foot"]');
+    const isWaiting = a.state === "waiting";
+    const isWorking = a.state === "working";
+    const askText = isWaiting ? (a.question_text || "等待你的确认与回复") : "";
+    const statusText = isWorking ? (a.status_text || "正在执行任务") : "";
+    const idleText = a.last_run_text || "暂无运行记录";
+
+    const footKey = isWaiting ? `Q|${askText}` : isWorking ? `W|${statusText}` : `I|${idleText}`;
+    if (card.dataset.footKey === footKey) return;
+    card.dataset.footKey = footKey;
+
+    if (isWaiting) {
+      mountTicker(foot, `<span class="foot-ask-tag">? 提问</span>`, askText, true);
+      return;
+    }
+    if (isWorking) {
+      mountTicker(
+        foot,
+        `<span class="foot-live-tag"><span class="dot ok pulse" style="width:7px;height:7px;"></span>动态</span>`,
+        statusText,
+        false
+      );
+      return;
+    }
+    foot.innerHTML = `<div class="foot-idle">${CLOCK_SVG}<span>${escapeHtml(idleText)}</span></div>`;
+  }
+
+  function patchAgentCard(card, a) {
+    const st = a.state || "offline";
+    const cardCls = `card agent-card state-${st}`;
+    if (card.className !== cardCls) card.className = cardCls;
+
+    setTextIfChanged(card.querySelector('[data-role="plan"]'), a.plan || a.subtitle || "");
+
+    const badge = card.querySelector('[data-role="badge"]');
+    const badgeCls = `status-badge ${st}`;
+    if (badge.className !== badgeCls) badge.className = badgeCls;
+
+    const dotClass =
+      st === "waiting" ? "dot pulse" : st === "working" ? "dot ok pulse" : st === "recent" ? "dot cyan" : "dot";
+    const dotEl = card.querySelector('[data-role="badge-dot"]');
+    if (dotEl.className !== dotClass) dotEl.className = dotClass;
+    setTextIfChanged(card.querySelector('[data-role="badge-text"]'), STATE_CN_BADGE[st] || a.state_label || "待机中");
+
     const wins = Array.isArray(a.windows) ? a.windows : [];
     const wPrimary = wins[0] || null;
     const pPct = wPrimary && wPrimary.used_percent !== null && wPrimary.used_percent !== undefined ? wPrimary.used_percent : null;
-    const accent = ACCENT_VAR[a.id] || "var(--cyan)";
-    const heroColor = colorForPct(pPct, a.id);
     const primaryLabel = wPrimary ? (WIN_CN[wPrimary.key] || WIN_CN[wPrimary.label] || wPrimary.label) + "已用" : "用量";
 
-    const dotClass = a.state === "working" ? "ok pulse" : a.state === "recent" ? "cyan" : "";
-    const statusText = STATE_CN_BADGE[a.state] || a.state_label || "待机中";
+    const heroKey = `${pPct !== null ? Math.round(pPct) : "--"}|${pPct >= 92 ? "c" : pPct >= 72 ? "a" : "n"}`;
+    const heroEl = card.querySelector('[data-role="hero-pct"]');
+    if (heroEl.dataset.heroKey !== heroKey) {
+      heroEl.dataset.heroKey = heroKey;
+      heroEl.style.color = pPct >= 92 ? "var(--coral)" : pPct >= 72 ? "var(--amber)" : "var(--text-primary)";
+      heroEl.innerHTML = `${pPct !== null ? Math.round(pPct) : "--"}<small>%</small>`;
+    }
+    setTextIfChanged(card.querySelector('[data-role="hero-caption"]'), primaryLabel);
+
+    const askBeacon = card.querySelector('[data-role="ask-beacon"]');
+    const askCls = `ask-beacon${st === "waiting" ? " visible" : ""}`;
+    if (askBeacon.className !== askCls) askBeacon.className = askCls;
+
+    const eqEl = card.querySelector('[data-role="eq"]');
+    const eqCls = `eq-bars ${st}`;
+    if (eqEl.className !== eqCls) eqEl.className = eqCls;
 
     const winRowsHtml = wins.length
       ? wins.map((w) => {
@@ -204,74 +380,67 @@
       ? `<div class="win-note ${a.primary_pct >= 99 ? 'alert' : ''}">${escapeHtml(a.note)}</div>`
       : "";
 
-    const displayName = a.id === "antigravity" ? "Antigravity" : a.id === "codex" ? "Codex" : a.id === "claude" ? "Claude" : "DSH";
-    const footText = a.window_title
-      ? `${fmtAge(a.last_active_sec)} · ${a.window_title}`
-      : `${a.state_cn || statusText} · ${fmtAge(a.last_active_sec)}`;
+    const winCol = card.querySelector('[data-role="windows"]');
+    const winSig = `${winRowsHtml}|${noteHtml}`;
+    if (winCol.dataset.winSig !== winSig) {
+      winCol.dataset.winSig = winSig;
+      winCol.innerHTML = winRowsHtml + noteHtml;
+    }
 
-    return `
-      <article class="card agent-card state-${escapeHtml(a.state)}">
-        <div class="top-edge" style="background:linear-gradient(90deg, transparent, ${accent}, transparent);"></div>
+    updateCardFooter(card, a);
+  }
 
-        <div class="card-head">
-          <div class="agent-id-wrap">
-            <div class="logo-well">${ICONS[a.icon] || ""}</div>
-            <div class="name-col">
-              <div class="agent-name">${escapeHtml(displayName)}</div>
-              <div class="agent-plan">${escapeHtml(a.plan || a.subtitle)}</div>
-            </div>
-          </div>
-          <div class="status-badge ${escapeHtml(a.state)}">
-            <span class="dot ${dotClass}"></span>
-            <span>${escapeHtml(statusText)}</span>
-          </div>
-        </div>
-
-        <div class="hero-row">
-          <div class="hero-left">
-            <div class="hero-pct num" style="color:${pPct >= 92 ? 'var(--coral)' : pPct >= 72 ? 'var(--amber)' : 'var(--text-primary)'}">
-              ${pPct !== null ? Math.round(pPct) : "--"}<small>%</small>
-            </div>
-            <div class="hero-caption">${escapeHtml(primaryLabel)}</div>
-          </div>
-          <div class="eq-bars ${escapeHtml(a.state)}">
-            <span></span><span></span><span></span><span></span>
-          </div>
-        </div>
-
-        <div class="windows-col">
-          ${winRowsHtml}
-          ${noteHtml}
-        </div>
-
-        <div class="card-foot">
-          <div class="foot-task">${escapeHtml(footText)}</div>
-        </div>
-      </article>
-    `;
+  function updateLocalClock() {
+    const d = new Date();
+    const s =
+      String(d.getHours()).padStart(2, "0") +
+      ":" +
+      String(d.getMinutes()).padStart(2, "0") +
+      ":" +
+      String(d.getSeconds()).padStart(2, "0");
+    setTextIfChanged(document.getElementById("clock-now"), s);
   }
 
   function render(data) {
     if (!data) return;
-    lastData = data;
-    document.getElementById("clock-now").textContent = data.local_time || "--:--:--";
+    if (data.local_time) setTextIfChanged(document.getElementById("clock-now"), data.local_time);
 
     const sum = data.summary || {};
     const active = sum.active_count || 0;
+    const waiting = sum.waiting_count || 0;
     const total = sum.total || 4;
-    const dotActive = document.getElementById("dot-active");
-    dotActive.className = "dot" + (active > 0 ? " ok pulse" : "");
-    document.getElementById("txt-active").textContent = `${active}/${total} 工作中`;
-    document.getElementById("txt-online").textContent = `${sum.running_count || 0} 在线`;
-    document.getElementById("pill-host").textContent = `CPU ${sum.cpu_pct ?? "--"}% · 内存 ${sum.ram_pct ?? "--"}%`;
 
-    grid.innerHTML = (data.agents || []).map(renderAgentCard).join("");
+    const pillWait = document.getElementById("pill-waiting");
+    const waitCls = waiting > 0 ? "pill pill-waiting" : "pill pill-waiting hidden";
+    if (pillWait.className !== waitCls) pillWait.className = waitCls;
+    if (waiting > 0) setTextIfChanged(document.getElementById("txt-waiting"), `${waiting} 待回复`);
+
+    const dotActive = document.getElementById("dot-active");
+    const dotCls = "dot" + (active > 0 ? " ok pulse" : "");
+    if (dotActive.className !== dotCls) dotActive.className = dotCls;
+    setTextIfChanged(document.getElementById("txt-active"), `${active}/${total} 工作中`);
+    setTextIfChanged(document.getElementById("txt-online"), `${sum.running_count || 0} 在线`);
+    setTextIfChanged(document.getElementById("pill-host"), `CPU ${sum.cpu_pct ?? "--"}% · 内存 ${sum.ram_pct ?? "--"}%`);
+
+    const agents = data.agents || [];
+    for (const a of agents) {
+      let card = cardMap.get(a.id);
+      if (!card) {
+        card = createCardShell(a);
+        cardMap.set(a.id, card);
+        grid.appendChild(card);
+      }
+      patchAgentCard(card, a);
+    }
   }
 
   initTheme();
-  loadAutostart();
+  loadSharedState();
+  updateLocalClock();
+  setInterval(updateLocalClock, 1000);
 
   async function poll() {
+    if (document.hidden) return;
     try {
       const res = await fetch(`/api/ai?demo=${demoMode ? 1 : 0}`, { cache: "no-store" });
       if (res.ok) render(await res.json());
@@ -279,5 +448,5 @@
   }
 
   poll();
-  setInterval(poll, 2000);
+  setInterval(poll, 3000);
 })();

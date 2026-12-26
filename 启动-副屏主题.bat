@@ -14,7 +14,7 @@ where pyw >nul 2>&1
 if not errorlevel 1 set "PYW=pyw"
 if defined PYW goto :launch
 
-echo [错误] 未找到 pythonw.exe，无法启动AI 工作台副屏。
+echo [错误] 未找到 pythonw.exe，无法启动副屏主题。
 echo 请先安装 Python 3.10+ 并运行「安装依赖.bat」。
 echo.
 pause
@@ -28,5 +28,5 @@ set "PYW=%~1"
 goto :eof
 
 :launch
-start "" "%PYW%" "%~dp0window_host.py" --theme ai %*
+start "" "%PYW%" "%~dp0window_host.py" %*
 endlocal
