@@ -91,6 +91,7 @@ _ASK_TOOL_NAMES = {
     "ask_user",
     "ask_user_question",
     "request_user_input",
+    "request_user_input_async",
     "user_question",
 }
 
@@ -533,11 +534,11 @@ def _enum_window_titles() -> dict[int, str]:
     return titles
 
 
-def _join_status_parts(parts: list[str], max_total: int = 220) -> str:
+def _join_status_parts(parts: list[str], max_total: int = 240) -> str:
     cleaned: list[str] = []
     seen_lower: list[str] = []
     for raw in parts:
-        p = _clean_text(raw, max_len=115)
+        p = _clean_text(raw, max_len=180)
         if not p:
             continue
         pl = p.lower()
@@ -1671,11 +1672,10 @@ class AICollector:
                 parts: list[str] = []
                 if title:
                     parts.append(f"【{title}】")
+                # Codex dynamic ticker strictly shows progress messages only (never shell/tool commands)
                 if parsed.get("report"):
                     parts.append(parsed["report"])
-                if parsed.get("action"):
-                    parts.append(parsed["action"])
-                status_text = _join_status_parts(parts) or (f"【{title}】正在执行任务" if title else "正在执行任务")
+                status_text = _join_status_parts(parts) or (f"【{title}】正在推进任务…" if title else "正在推进任务…")
 
         return {
             "last_ts": last_ts if last_ts > 0 else None,
@@ -1687,18 +1687,208 @@ class AICollector:
         }
 
     @staticmethod
-    def _clean_codex_cmd(cmd: Any) -> str:
-        if isinstance(cmd, list) and cmd:
-            raw = str(cmd[-1]) if len(cmd) >= 2 else str(cmd[0])
-        elif isinstance(cmd, str):
-            raw = cmd
-        else:
+    def _clean_codex_prompt_text(raw: str, max_len: int = 170) -> str:
+        """Keep the main prompt paragraph(s) of a Codex user-input question, dropping trailing '- option' bullets."""
+        if not raw:
             return ""
-        # Strip repetitive PowerShell UTF-8 encoding bootstrap lines
-        s = re.sub(r"^\s*\[Console\]::OutputEncoding\s*=[^;\n]+;?\s*", "", raw)
-        s = re.sub(r"^\s*\$OutputEncoding\s*=[^;\n]+;?\s*", "", s)
-        s = re.sub(r"^\s*chcp\s+\d+[^;\n]*;?\s*", "", s, flags=re.I)
-        return _clean_text(s, 56)
+        kept: list[str] = []
+        for ln in str(raw).splitlines():
+            s = ln.strip()
+            if not s:
+                if kept:
+                    break
+                continue
+            if s.startswith(("- ", "* ", "• ")):
+                if kept:
+                    break
+                continue
+            kept.append(s)
+        return _clean_text(" ".join(kept) if kept else raw, max_len=max_len)
+
+    @staticmethod
+    def _is_internal_codex_msg(txt: str) -> bool:
+        s = txt.strip()
+        if not s:
+            return True
+        if s.startswith("::") or s.startswith("<command_sessions>") or s.startswith("<send_user_message"):
+            return True
+        return False
+
+    @classmethod
+    def _parse_codex_rows(cls, rows: list[dict[str, Any]], project: str = "") -> dict[str, Any]:
+        if not rows:
+            return {"project": project}
+
+        turn_in_progress = False
+        saw_turn_marker = False
+        turn_start = 0
+
+        # Track unresolved questions accurately, including Codex's async questions
+        # (`request_user_input_async`), where Codex continues running background `exec`
+        # commands until the user sends `<send_user_message_question_reply>` (UserMessage).
+        pending_asks: list[dict[str, str]] = []
+        awaiting_ask_meta = False  # True right after request_user_input_async until paired AgentMessage / call_id seen
+
+        for idx, r in enumerate(rows):
+            t = r.get("type")
+            p = r.get("payload") or {}
+            if not isinstance(p, dict):
+                continue
+            pt = str(p.get("type") or "")
+
+            if t == "turn_context" and p.get("cwd") and not project:
+                clean_c = _strip_win_long_prefix(p["cwd"])
+                project = os.path.basename(clean_c.rstrip("\\/"))
+                continue
+
+            if pt == "task_started":
+                turn_in_progress = True
+                saw_turn_marker = True
+                turn_start = idx
+                pending_asks.clear()
+                awaiting_ask_meta = False
+            elif pt in ("task_complete", "turn_aborted"):
+                turn_in_progress = False
+                saw_turn_marker = True
+                turn_start = idx
+                pending_asks.clear()
+                awaiting_ask_meta = False
+            elif pt in ("exec_approval_request", "apply_patch_approval_request", "request_user_input"):
+                qtxt = _clean_text(
+                    p.get("reason") or p.get("question") or p.get("prompt") or "等待你的确认或授权", 170
+                )
+                pending_asks.append({"call_id": str(p.get("call_id") or ""), "text": qtxt, "kind": "sync"})
+                awaiting_ask_meta = False
+            elif t == "response_item" and pt in ("function_call", "custom_tool_call"):
+                fname = str(p.get("name") or "").lower()
+                if fname in _ASK_TOOL_NAMES:
+                    fargs = _parse_arg_value(p.get("arguments"))
+                    qtxt = _extract_ask_tool_question(fargs) if (isinstance(fargs, dict) and fargs) else ""
+                    pending_asks.append({
+                        "call_id": str(p.get("call_id") or ""),
+                        "text": qtxt,
+                        "kind": "async" if "async" in fname else "sync",
+                    })
+                    awaiting_ask_meta = True
+                elif fname:
+                    # Only clear synchronous approval/ask on non-ask tool execution; async asks remain open until user replies!
+                    pending_asks = [a for a in pending_asks if a["kind"] == "async"]
+                    awaiting_ask_meta = False
+            elif t == "response_item" and pt == "function_call_output" and awaiting_ask_meta and pending_asks:
+                cid = str(p.get("call_id") or "")
+                out_str = str(p.get("output") or "")
+                if cid and not pending_asks[-1]["call_id"] and ("accepted" in out_str or pending_asks[-1]["kind"] == "async"):
+                    pending_asks[-1]["call_id"] = cid
+                awaiting_ask_meta = False
+            elif pt == "item_completed":
+                it = p.get("item") or {}
+                if not isinstance(it, dict):
+                    continue
+                itype = it.get("type")
+                if itype == "UserMessage":
+                    utxt = "".join(c.get("text", "") for c in (it.get("content") or []) if isinstance(c, dict))
+                    if "<send_user_message_question_reply>" in utxt and pending_asks:
+                        # Remove any pending ask whose call_id appears in the reply (or clear all if call_id unknown)
+                        rem = [a for a in pending_asks if a["call_id"] and a["call_id"] not in utxt]
+                        pending_asks = rem
+                    else:
+                        pending_asks.clear()
+                    awaiting_ask_meta = False
+                elif itype == "AgentMessage" and awaiting_ask_meta and pending_asks:
+                    txt = "".join(c.get("text", "") for c in (it.get("content") or []) if isinstance(c, dict)).strip()
+                    if txt and not cls._is_internal_codex_msg(txt):
+                        pending_asks[-1]["text"] = cls._clean_codex_prompt_text(txt, 175)
+                        it_id = str(it.get("id") or "")
+                        if it_id.startswith("call_") and not pending_asks[-1]["call_id"]:
+                            pending_asks[-1]["call_id"] = it_id
+                elif itype in ("CommandExecution", "Extension", "McpToolCall"):
+                    pending_asks = [a for a in pending_asks if a["kind"] == "async"]
+                    awaiting_ask_meta = False
+            elif pt == "user_message":
+                pending_asks.clear()
+                awaiting_ask_meta = False
+            elif t == "response_item" and pt == "message":
+                role = str(p.get("role") or "").lower()
+                if role == "user":
+                    c = p.get("content")
+                    utxt = "".join(x.get("text", "") for x in c if isinstance(x, dict)) if isinstance(c, list) else str(c or "")
+                    if "<send_user_message_question_reply>" in utxt and pending_asks:
+                        pending_asks = [a for a in pending_asks if a["call_id"] and a["call_id"] not in utxt]
+                    else:
+                        pending_asks.clear()
+                    awaiting_ask_meta = False
+                elif role == "assistant" and awaiting_ask_meta and pending_asks and not pending_asks[-1]["text"]:
+                    c = p.get("content")
+                    txt = "".join(x.get("text", "") for x in c if isinstance(x, dict)) if isinstance(c, list) else str(c or "")
+                    if txt.strip() and not cls._is_internal_codex_msg(txt):
+                        pending_asks[-1]["text"] = cls._clean_codex_prompt_text(txt, 175)
+
+        has_pending_ask = bool(pending_asks)
+        pending_ask_text = pending_asks[-1]["text"] if pending_asks else ""
+
+        if not saw_turn_marker and rows:
+            last_p = rows[-1].get("payload") or {}
+            last_pt = last_p.get("type") if isinstance(last_p, dict) else ""
+            if last_pt == "item_completed" and (last_p.get("item") or {}).get("type") == "AgentMessage":
+                turn_in_progress = has_pending_ask
+            elif last_pt not in ("task_complete", "turn_aborted"):
+                turn_in_progress = True
+
+        # Extract latest human-readable progress message ONLY (no commands/tools)
+        scan_rows = rows[turn_start:] if turn_in_progress else rows[-40:]
+        report = ""
+        raw_agent_msg = ""
+        for r in reversed(scan_rows):
+            t = r.get("type")
+            p = r.get("payload") or {}
+            if not isinstance(p, dict):
+                continue
+            pt = p.get("type")
+            if pt == "item_completed":
+                it = p.get("item") or {}
+                if not isinstance(it, dict):
+                    continue
+                itype = it.get("type")
+                if itype == "AgentMessage":
+                    txt = "".join(c.get("text", "") for c in (it.get("content") or []) if isinstance(c, dict)).strip()
+                    if txt and not cls._is_internal_codex_msg(txt):
+                        raw_agent_msg = txt
+                        report = _clean_text(txt, 165)
+                        break
+                elif itype == "Reasoning" and not report:
+                    st = it.get("summary_text") or []
+                    if isinstance(st, list) and st:
+                        cand = _clean_text(" ".join(str(x) for x in st), 140)
+                        if cand:
+                            report = cand
+            elif pt == "agent_message" and p.get("message"):
+                txt = str(p.get("message")).strip()
+                if txt and not cls._is_internal_codex_msg(txt):
+                    raw_agent_msg = txt
+                    report = _clean_text(txt, 165)
+                    break
+            elif t == "response_item" and pt == "message" and str(p.get("role") or "").lower() == "assistant":
+                c = p.get("content")
+                txt = ("".join(x.get("text", "") for x in c if isinstance(x, dict)) if isinstance(c, list) else str(c or "")).strip()
+                if txt and not cls._is_internal_codex_msg(txt):
+                    raw_agent_msg = txt
+                    report = _clean_text(txt, 165)
+                    break
+            elif pt == "agent_reasoning" and not report and p.get("text"):
+                cand = _clean_text(p.get("text"), 140)
+                if cand:
+                    report = cand
+
+        final_question = _extract_user_question(raw_agent_msg) if (not turn_in_progress and raw_agent_msg) else ""
+        return {
+            "project": project,
+            "turn_in_progress": turn_in_progress,
+            "explicit_waiting": has_pending_ask,
+            "explicit_question": pending_ask_text or ("等待你的选择或确认" if has_pending_ask else ""),
+            "final_question": final_question,
+            "report": report,
+            "action": "",
+        }
 
     @classmethod
     def _parse_codex_session(cls, path: str) -> dict[str, Any]:
@@ -1709,113 +1899,10 @@ class AICollector:
         if cwd:
             project = os.path.basename(cwd.rstrip("\\/"))
 
-        rows = _read_jsonl_tail(path, max_bytes=393216, max_lines=140)
-        if not rows:
-            return {"project": project}
-
-        turn_in_progress = False
-        saw_turn_marker = False
-        turn_start = 0
-        for idx, r in enumerate(rows):
-            p = r.get("payload") or {}
-            if not isinstance(p, dict):
-                continue
-            pt = p.get("type")
-            if pt == "task_started":
-                turn_in_progress = True
-                saw_turn_marker = True
-                turn_start = idx
-            elif pt in ("task_complete", "turn_aborted"):
-                turn_in_progress = False
-                saw_turn_marker = True
-                turn_start = idx
-            elif r.get("type") == "turn_context" and p.get("cwd") and not project:
-                clean_c = _strip_win_long_prefix(p["cwd"])
-                project = os.path.basename(clean_c.rstrip("\\/"))
-
-        if not saw_turn_marker and rows:
-            last_p = rows[-1].get("payload") or {}
-            last_pt = last_p.get("type") if isinstance(last_p, dict) else ""
-            if last_pt == "item_completed" and (last_p.get("item") or {}).get("type") == "AgentMessage":
-                turn_in_progress = False
-            elif last_pt not in ("task_complete", "turn_aborted"):
-                turn_in_progress = True
-
-        explicit_waiting = False
-        explicit_question = ""
-        last_p = rows[-1].get("payload") if isinstance(rows[-1].get("payload"), dict) else {}
-        last_pt = str(last_p.get("type") or "").lower()
-        if any(k in last_pt for k in ("approval_request", "request_user_input")):
-            explicit_waiting = True
-            explicit_question = _clean_text(last_p.get("reason") or last_p.get("question") or last_p.get("command") or "等待你的确认或授权", 100)
-
-        scan_rows = rows[turn_start:] if turn_in_progress else rows[-35:]
-        report = ""
-        raw_agent_msg = ""
-        action = ""
-        for r in reversed(scan_rows):
-            p = r.get("payload") or {}
-            if not isinstance(p, dict):
-                continue
-            pt = p.get("type")
-            if pt == "item_completed":
-                it = p.get("item") or {}
-                if not isinstance(it, dict):
-                    continue
-                itype = it.get("type")
-                if itype == "AgentMessage" and not raw_agent_msg:
-                    for c in it.get("content") or []:
-                        if isinstance(c, dict) and c.get("text"):
-                            raw_agent_msg = str(c["text"])
-                            report = _clean_text(raw_agent_msg, 90)
-                            break
-                elif itype == "Reasoning" and not report:
-                    st = it.get("summary_text") or []
-                    if isinstance(st, list) and st:
-                        report = _clean_text(" ".join(str(x) for x in st), 85)
-                elif itype == "Extension" and not action:
-                    kind = str(it.get("kind") or "")
-                    q = str(it.get("query") or "").strip()
-                    if not q and isinstance(it.get("action"), dict):
-                        act = it["action"]
-                        q = str(act.get("query") or "")
-                        if not q and isinstance(act.get("queries"), list) and act["queries"]:
-                            q = str(act["queries"][0])
-                    if "search" in kind.lower() or q:
-                        q_clean = re.sub(r"\bsite:\S+\s*", "", q).strip() or q
-                        action = f"网页搜索: {_clean_text(q_clean, 56)}"
-                    elif kind:
-                        action = f"调用扩展: {kind}"
-                elif itype == "CommandExecution" and not action:
-                    cmd_clean = cls._clean_codex_cmd(it.get("command"))
-                    if cmd_clean:
-                        action = f"执行命令: {cmd_clean}"
-            elif pt == "agent_message" and not raw_agent_msg and p.get("message"):
-                raw_agent_msg = str(p.get("message"))
-                report = _clean_text(raw_agent_msg, 90)
-            elif pt == "agent_reasoning" and not report and p.get("text"):
-                report = _clean_text(p.get("text"), 85)
-            elif pt in ("function_call", "custom_tool_call"):
-                fname = str(p.get("name") or "")
-                if turn_in_progress and fname.lower() in _ASK_TOOL_NAMES and not explicit_waiting:
-                    explicit_waiting = True
-                    fargs = _parse_arg_value(p.get("arguments"))
-                    explicit_question = _extract_ask_tool_question(fargs if isinstance(fargs, dict) else {})
-                if not action and fname:
-                    action = cls._format_tool_action(fname, {})
-            if raw_agent_msg and action:
-                break
-
-        final_question = _extract_user_question(raw_agent_msg) if (not turn_in_progress and raw_agent_msg) else ""
-        return {
-            "project": project,
-            "turn_in_progress": turn_in_progress,
-            "explicit_waiting": explicit_waiting,
-            "explicit_question": explicit_question,
-            "final_question": final_question,
-            "report": report,
-            "action": action,
-        }
+        # Read 2 MB tail (cached by mtime+size) so long bursts of background exec calls
+        # never push an unanswered async question or the latest progress message out of window.
+        rows = _read_jsonl_tail(path, max_bytes=2097152, max_lines=900)
+        return cls._parse_codex_rows(rows, project=project)
 
     # --- Claude ---
     def _inspect_claude(
