@@ -364,87 +364,84 @@ def _stat_mtime(path: str) -> float:
         return 0.0
 
 
+def _strip_win_long_prefix(p: str) -> str:
+    s = str(p or "").strip()
+    if s.startswith("\\\\?\\"):
+        return s[4:]
+    return s
+
+
 def _discover_newest_dsh_session() -> tuple[float, str]:
-    """Fast scandir lookup of newest DSH session file (avoids walking 780+ files every tick)."""
+    """Fast scandir lookup of newest DSH session file across all workspaces (handles resumed multi-day sessions)."""
     root = HOME / ".dsh" / "sessions"
     if not root.is_dir():
         return 0.0, ""
     best_t = 0.0
     best_p = ""
     try:
-        ws_dirs: list[tuple[float, str]] = []
         with os.scandir(root) as it:
-            for e in it:
-                if e.is_dir():
-                    try:
-                        ws_dirs.append((e.stat().st_mtime, e.path))
-                    except OSError:
-                        continue
-        ws_dirs.sort(key=lambda x: x[0], reverse=True)
-        # Only inspect top 8 most recently touched workspace folders
-        for _, ws_path in ws_dirs[:8]:
-            try:
-                sess_dirs: list[tuple[float, str]] = []
-                with os.scandir(ws_path) as sit:
-                    for se in sit:
-                        if se.is_dir():
-                            try:
-                                sess_dirs.append((se.stat().st_mtime, se.path))
-                            except OSError:
-                                continue
-                        elif se.is_file() and se.name.startswith("session") and ".jsonl" in se.name:
-                            mt = se.stat().st_mtime
-                            if mt > best_t:
-                                best_t, best_p = mt, se.path
-                sess_dirs.sort(key=lambda x: x[0], reverse=True)
-                for _, sp in sess_dirs[:4]:
-                    with os.scandir(sp) as fit:
-                        for fe in fit:
-                            if fe.is_file() and fe.name.startswith("session") and ".jsonl" in fe.name:
+            for ws in it:
+                if not ws.is_dir():
+                    continue
+                try:
+                    with os.scandir(ws.path) as sit:
+                        for se in sit:
+                            if se.is_dir():
                                 try:
-                                    mt = fe.stat().st_mtime
-                                    if mt > best_t:
-                                        best_t, best_p = mt, fe.path
+                                    with os.scandir(se.path) as fit:
+                                        for fe in fit:
+                                            if fe.is_file() and fe.name.startswith("session") and ".jsonl" in fe.name:
+                                                try:
+                                                    mt = fe.stat().st_mtime
+                                                    if mt > best_t:
+                                                        best_t, best_p = mt, fe.path
+                                                except OSError:
+                                                    continue
                                 except OSError:
                                     continue
-            except OSError:
-                continue
+                            elif se.is_file() and se.name.startswith("session") and ".jsonl" in se.name:
+                                try:
+                                    mt = se.stat().st_mtime
+                                    if mt > best_t:
+                                        best_t, best_p = mt, se.path
+                                except OSError:
+                                    continue
+                except OSError:
+                    continue
     except OSError:
         pass
     return best_t, best_p
 
 
 def _discover_newest_codex_session() -> tuple[float, str]:
-    """Fast scandir lookup descending YYYY/MM/DD newest folders first."""
+    """Scan all YYYY/MM/DD Codex session folders by file mtime so resumed multi-day threads are never missed."""
     root = HOME / ".codex" / "sessions"
     if not root.is_dir():
         return 0.0, ""
     best_t = 0.0
     best_p = ""
     try:
-        def _sorted_dirs(p: Path, limit: int = 3) -> list[Path]:
-            items = []
-            with os.scandir(p) as it:
-                for e in it:
-                    if e.is_dir():
-                        items.append((e.name, Path(e.path)))
-            items.sort(key=lambda x: x[0], reverse=True)
-            return [x[1] for x in items[:limit]]
-
-        for ydir in _sorted_dirs(root, 2):
-            for mdir in _sorted_dirs(ydir, 2):
-                for ddir in _sorted_dirs(mdir, 4):
-                    with os.scandir(ddir) as fit:
-                        for fe in fit:
-                            if fe.is_file() and fe.name.startswith("rollout-") and fe.name.endswith(".jsonl"):
-                                try:
-                                    mt = fe.stat().st_mtime
-                                    if mt > best_t:
-                                        best_t, best_p = mt, fe.path
-                                except OSError:
-                                    continue
-                    if best_p:
-                        return best_t, best_p
+        for y in os.scandir(root):
+            if not y.is_dir():
+                continue
+            for m in os.scandir(y.path):
+                if not m.is_dir():
+                    continue
+                for d in os.scandir(m.path):
+                    if not d.is_dir():
+                        continue
+                    try:
+                        with os.scandir(d.path) as fit:
+                            for fe in fit:
+                                if fe.is_file() and fe.name.startswith("rollout-") and fe.name.endswith(".jsonl"):
+                                    try:
+                                        mt = fe.stat().st_mtime
+                                        if mt > best_t:
+                                            best_t, best_p = mt, fe.path
+                                    except OSError:
+                                        continue
+                    except OSError:
+                        continue
     except OSError:
         pass
     return best_t, best_p
@@ -572,6 +569,10 @@ class AICollector:
         self._session_cache: dict[str, tuple[tuple[str, float, int], dict[str, Any]]] = {}
         self._ag_db_sig: tuple[float, int, float, int] = (0.0, 0, 0.0, 0)
         self._ag_db_cache: dict[str, Any] = {}
+        self._cx_db_sig: tuple[str, float, int, float, int] = ("", 0.0, 0, 0.0, 0)
+        self._cx_db_cache: dict[str, Any] = {}
+        self._cx_turn_sig: tuple[str, float, int, float, int] = ("", 0.0, 0, 0.0, 0)
+        self._cx_turn_cache: dict[str, Any] = {}
 
         # Throttled discovery & process caches (cuts CPU by 5-10x)
         self._last_discovery = 0.0
@@ -1527,16 +1528,124 @@ class AICollector:
         }
 
     # --- Codex ---
+    def _read_codex_state_db_cached(self) -> dict[str, Any]:
+        """Read-only cached lookup of newest active thread from ~/.codex/state_*.sqlite."""
+        cands = sorted(glob.glob(str(HOME / ".codex" / "state_*.sqlite")), reverse=True)
+        if not cands:
+            return {}
+        db_path = Path(cands[0])
+        wal_path = Path(str(db_path) + "-wal")
+        try:
+            st1 = os.stat(db_path)
+            st2 = os.stat(wal_path) if wal_path.is_file() else None
+            sig = (str(db_path), st1.st_mtime, st1.st_size, st2.st_mtime if st2 else 0.0, st2.st_size if st2 else 0)
+        except OSError:
+            return self._cx_db_cache
+        if sig == self._cx_db_sig and self._cx_db_cache:
+            return self._cx_db_cache
+
+        res: dict[str, Any] = {}
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.35)
+            try:
+                rows = con.execute(
+                    "SELECT id, name, cwd, rollout_path, updated_at, source "
+                    "FROM threads "
+                    "WHERE IFNULL(archived, 0) = 0 "
+                    "ORDER BY updated_at DESC LIMIT 6"
+                ).fetchall()
+            finally:
+                con.close()
+            # Prefer non-subagent thread if updated within 30s of top row, else newest row
+            picked = None
+            for r in rows:
+                src = str(r[5] or "")
+                if not src.startswith('{"subagent"'):
+                    picked = r
+                    break
+            if picked is None and rows:
+                picked = rows[0]
+            if picked:
+                tid, tname, tcwd, rpath, upd, _ = picked
+                clean_cwd = _strip_win_long_prefix(tcwd or "")
+                res = {
+                    "thread_id": str(tid or ""),
+                    "name": str(tname or "").strip(),
+                    "project": os.path.basename(clean_cwd.rstrip("\\/")) if clean_cwd else "",
+                    "rollout_path": _strip_win_long_prefix(rpath or ""),
+                    "updated_at": float(upd or 0),
+                }
+        except Exception:
+            return self._cx_db_cache
+
+        self._cx_db_sig = sig
+        self._cx_db_cache = res
+        return res
+
+    def _read_codex_turn_active_cached(self, thread_id: str) -> bool:
+        """Check ~/.codex/turn_metadata_*.sqlite for an open turn (position == -1 and final_agent_ordinal IS NULL)."""
+        if not thread_id:
+            return False
+        cands = sorted(glob.glob(str(HOME / ".codex" / "turn_metadata_*.sqlite")), reverse=True)
+        if not cands:
+            return False
+        db_path = Path(cands[0])
+        wal_path = Path(str(db_path) + "-wal")
+        try:
+            st1 = os.stat(db_path)
+            st2 = os.stat(wal_path) if wal_path.is_file() else None
+            sig = (str(db_path), st1.st_mtime, st1.st_size, st2.st_mtime if st2 else 0.0, st2.st_size if st2 else 0)
+        except OSError:
+            return bool(self._cx_turn_cache.get(thread_id))
+        if sig == self._cx_turn_sig and thread_id in self._cx_turn_cache:
+            return bool(self._cx_turn_cache.get(thread_id))
+
+        active_map: dict[str, bool] = {}
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.35)
+            try:
+                row = con.execute(
+                    "SELECT position, final_agent_ordinal FROM turns WHERE rollout = ? ORDER BY id DESC LIMIT 1",
+                    (thread_id,),
+                ).fetchone()
+            finally:
+                con.close()
+            if row is not None:
+                pos, final_ord = row
+                active_map[thread_id] = (int(pos) == -1 and final_ord is None)
+            else:
+                active_map[thread_id] = False
+        except Exception:
+            return bool(self._cx_turn_cache.get(thread_id))
+
+        self._cx_turn_sig = sig
+        self._cx_turn_cache = active_map
+        return bool(active_map.get(thread_id))
+
     def _inspect_codex(
         self, now: float, running: bool, win_title: str, active_win: float, wait_win: float
     ) -> dict[str, Any]:
-        sess_path = self._discovered_paths.get("codex", "")
-        last_ts = _stat_mtime(sess_path)
+        db_info = self._read_codex_state_db_cached()
+        db_roll = db_info.get("rollout_path") or ""
+        disc_roll = self._discovered_paths.get("codex", "")
+
+        db_roll_mt = _stat_mtime(db_roll) if (db_roll and os.path.isfile(db_roll)) else 0.0
+        disc_roll_mt = _stat_mtime(disc_roll)
+        if db_roll_mt >= disc_roll_mt and db_roll_mt > 0:
+            sess_path = db_roll
+            roll_mt = db_roll_mt
+        else:
+            sess_path = disc_roll
+            roll_mt = disc_roll_mt
+
+        db_upd = float(db_info.get("updated_at") or 0.0)
+        last_ts = max(roll_mt, db_upd)
         age = (now - last_ts) if last_ts > 0 else 1e9
 
         parsed = self._cached_parse("codex", sess_path, self._parse_codex_session) if sess_path else {}
-        title = win_title or parsed.get("project") or ""
-        turn_in_progress = bool(parsed.get("turn_in_progress"))
+        db_turn_open = self._read_codex_turn_active_cached(db_info.get("thread_id", ""))
+        title = db_info.get("name") or win_title or db_info.get("project") or parsed.get("project") or ""
+        turn_in_progress = bool(parsed.get("turn_in_progress")) or db_turn_open
         explicit_wait = bool(parsed.get("explicit_waiting"))
         final_question = str(parsed.get("final_question") or "")
 
@@ -1552,11 +1661,11 @@ class AICollector:
         working = False
         status_text = ""
         if not waiting:
-            if turn_in_progress and running and age <= 150:
+            if turn_in_progress and running and age <= 180:
                 working = True
             elif turn_in_progress and age <= active_win:
                 working = True
-            elif not parsed and running and age <= active_win:
+            elif running and age <= active_win:
                 working = True
             if working:
                 parts: list[str] = []
@@ -1577,16 +1686,30 @@ class AICollector:
             "status_text": status_text,
         }
 
+    @staticmethod
+    def _clean_codex_cmd(cmd: Any) -> str:
+        if isinstance(cmd, list) and cmd:
+            raw = str(cmd[-1]) if len(cmd) >= 2 else str(cmd[0])
+        elif isinstance(cmd, str):
+            raw = cmd
+        else:
+            return ""
+        # Strip repetitive PowerShell UTF-8 encoding bootstrap lines
+        s = re.sub(r"^\s*\[Console\]::OutputEncoding\s*=[^;\n]+;?\s*", "", raw)
+        s = re.sub(r"^\s*\$OutputEncoding\s*=[^;\n]+;?\s*", "", s)
+        s = re.sub(r"^\s*chcp\s+\d+[^;\n]*;?\s*", "", s, flags=re.I)
+        return _clean_text(s, 56)
+
     @classmethod
     def _parse_codex_session(cls, path: str) -> dict[str, Any]:
         head = _read_first_jsonl_line(path)
         project = ""
         hp = head.get("payload") if isinstance(head.get("payload"), dict) else {}
-        cwd = hp.get("cwd") or ""
+        cwd = _strip_win_long_prefix(hp.get("cwd") or "")
         if cwd:
-            project = os.path.basename(str(cwd).rstrip("\\/"))
+            project = os.path.basename(cwd.rstrip("\\/"))
 
-        rows = _read_jsonl_tail(path, max_bytes=163840, max_lines=100)
+        rows = _read_jsonl_tail(path, max_bytes=393216, max_lines=140)
         if not rows:
             return {"project": project}
 
@@ -1607,7 +1730,8 @@ class AICollector:
                 saw_turn_marker = True
                 turn_start = idx
             elif r.get("type") == "turn_context" and p.get("cwd") and not project:
-                project = os.path.basename(str(p["cwd"]).rstrip("\\/"))
+                clean_c = _strip_win_long_prefix(p["cwd"])
+                project = os.path.basename(clean_c.rstrip("\\/"))
 
         if not saw_turn_marker and rows:
             last_p = rows[-1].get("payload") or {}
@@ -1617,7 +1741,6 @@ class AICollector:
             elif last_pt not in ("task_complete", "turn_aborted"):
                 turn_in_progress = True
 
-        # Check explicit approval / user-input events at tail
         explicit_waiting = False
         explicit_question = ""
         last_p = rows[-1].get("payload") if isinstance(rows[-1].get("payload"), dict) else {}
@@ -1626,7 +1749,7 @@ class AICollector:
             explicit_waiting = True
             explicit_question = _clean_text(last_p.get("reason") or last_p.get("question") or last_p.get("command") or "等待你的确认或授权", 100)
 
-        scan_rows = rows[turn_start:] if turn_in_progress else rows[-30:]
+        scan_rows = rows[turn_start:] if turn_in_progress else rows[-35:]
         report = ""
         raw_agent_msg = ""
         action = ""
@@ -1650,13 +1773,23 @@ class AICollector:
                     st = it.get("summary_text") or []
                     if isinstance(st, list) and st:
                         report = _clean_text(" ".join(str(x) for x in st), 85)
+                elif itype == "Extension" and not action:
+                    kind = str(it.get("kind") or "")
+                    q = str(it.get("query") or "").strip()
+                    if not q and isinstance(it.get("action"), dict):
+                        act = it["action"]
+                        q = str(act.get("query") or "")
+                        if not q and isinstance(act.get("queries"), list) and act["queries"]:
+                            q = str(act["queries"][0])
+                    if "search" in kind.lower() or q:
+                        q_clean = re.sub(r"\bsite:\S+\s*", "", q).strip() or q
+                        action = f"网页搜索: {_clean_text(q_clean, 56)}"
+                    elif kind:
+                        action = f"调用扩展: {kind}"
                 elif itype == "CommandExecution" and not action:
-                    cmd = it.get("command")
-                    if isinstance(cmd, list) and cmd:
-                        cmd_str = str(cmd[-1]) if len(cmd) >= 2 else str(cmd[0])
-                        action = f"执行命令: {_clean_text(cmd_str, 46)}"
-                    elif isinstance(cmd, str) and cmd.strip():
-                        action = f"执行命令: {_clean_text(cmd, 46)}"
+                    cmd_clean = cls._clean_codex_cmd(it.get("command"))
+                    if cmd_clean:
+                        action = f"执行命令: {cmd_clean}"
             elif pt == "agent_message" and not raw_agent_msg and p.get("message"):
                 raw_agent_msg = str(p.get("message"))
                 report = _clean_text(raw_agent_msg, 90)
