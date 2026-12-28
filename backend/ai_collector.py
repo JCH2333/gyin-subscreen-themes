@@ -784,7 +784,7 @@ class AICollector:
         return out
 
     @staticmethod
-    def _codex_tail(f: str, max_bytes: int = 262144) -> dict[str, Any] | None:
+    def _codex_tail(f: str, max_bytes: int = 1048576) -> dict[str, Any] | None:
         with open(f, "rb") as fh:
             fh.seek(0, 2)
             pos = fh.tell()
@@ -797,80 +797,121 @@ class AICollector:
                 for ln in reversed(data.split(b"\n")):
                     if b"rate_limits" in ln and b"token_count" in ln:
                         try:
-                            return json.loads(ln.decode("utf-8", "replace"))
+                            obj = json.loads(ln.decode("utf-8", "replace"))
+                            rl = (obj.get("payload") or {}).get("rate_limits")
+                            if isinstance(rl, dict) and (rl.get("primary") or rl.get("secondary")):
+                                return obj
                         except ValueError:
                             continue
         return None
 
+    def _codex_recent_rollout_candidates(self, limit: int = 10) -> list[str]:
+        """
+        Return newest Codex rollout paths combining state_*.sqlite (immune to Windows NTFS
+        delayed LastWriteTime on open file handles) and filesystem mtime discovery.
+        """
+        cands: list[str] = []
+        seen: set[str] = set()
+
+        def _add(p: str) -> None:
+            cp = _strip_win_long_prefix(p)
+            if not cp or not os.path.isfile(cp):
+                return
+            key = os.path.normcase(os.path.abspath(cp))
+            if key not in seen:
+                seen.add(key)
+                cands.append(cp)
+
+        # 1. SQLite state_*.sqlite threads ordered by updated_at DESC (accurate even while handle stays open)
+        db_cands = sorted(glob.glob(str(HOME / ".codex" / "state_*.sqlite")), reverse=True)
+        if db_cands:
+            try:
+                con = sqlite3.connect(f"file:{db_cands[0]}?mode=ro", uri=True, timeout=0.35)
+                try:
+                    rows = con.execute(
+                        "SELECT rollout_path FROM threads "
+                        "WHERE IFNULL(archived, 0) = 0 AND rollout_path IS NOT NULL "
+                        "ORDER BY updated_at DESC LIMIT ?",
+                        (limit,),
+                    ).fetchall()
+                finally:
+                    con.close()
+                for (rp,) in rows:
+                    _add(str(rp or ""))
+            except Exception:
+                pass
+
+        # 2. Filesystem mtime fallback (for CLI-only or older Codex installs without state_*.sqlite)
+        base = HOME / ".codex" / "sessions"
+        fs_files = sorted(
+            glob.glob(str(base / "**" / "rollout-*.jsonl"), recursive=True),
+            key=os.path.getmtime,
+            reverse=True,
+        )
+        for f in fs_files[:limit]:
+            _add(f)
+
+        return cands[: max(limit, 12)]
+
     def _quota_codex(self) -> dict[str, Any]:
         out: dict[str, Any] = {"ok": False, "plan": "Codex", "windows": []}
-        base = HOME / ".codex" / "sessions"
-        files = sorted(glob.glob(str(base / "**" / "rollout-*.jsonl"), recursive=True),
-                       key=os.path.getmtime, reverse=True)
+        files = self._codex_recent_rollout_candidates(limit=10)
         if not files:
             out["note"] = "无本地会话记录"
             return out
-        f = files[0]
-        obj = self._codex_tail(f)
-        if not obj:
+
+        # Pick the candidate whose rate_limits event has the genuinely newest JSON timestamp
+        # (never fooled by Windows NTFS frozen mtime on open long-lived rollout files).
+        best_obj: dict[str, Any] | None = None
+        best_file = ""
+        best_ts = -1.0
+        for f in files[:8]:
+            try:
+                obj = self._codex_tail(f)
+            except OSError:
+                continue
+            if not obj:
+                continue
+            ev_ts = _iso_to_epoch_float(obj.get("timestamp")) or _stat_mtime(f)
+            if ev_ts > best_ts:
+                best_ts = ev_ts
+                best_obj = obj
+                best_file = f
+
+        if not best_obj:
             out["note"] = "会话无额度字段"
             return out
-        rl = (obj.get("payload") or {}).get("rate_limits") or {}
+
+        rl = (best_obj.get("payload") or {}).get("rate_limits") or {}
         if rl.get("plan_type"):
             out["plan"] = str(rl["plan_type"]).upper()
 
+        now = time.time()
         for key in ("primary", "secondary"):
             w = rl.get(key)
             if isinstance(w, dict):
                 wm = _num(w.get("window_minutes"), 0) or 0
+                resets = _num(w.get("resets_at"))
+                used = _num(w.get("used_percent"), 0.0) or 0.0
                 k, label = _pick_win(wm * 60 if wm else None)
+                # If an old snapshot's reset window already passed, show 0% cleanly
+                if resets and now >= resets and (now - best_ts) > 60:
+                    used = 0.0
                 out["windows"].append({
                     "key": k or key,
                     "label": label or (f"{int(wm)}M" if wm else "WIN"),
-                    "used_percent": round(_num(w.get("used_percent"), 0.0) or 0.0, 1),
-                    "resets_at": int(_num(w.get("resets_at")) or 0) or None,
+                    "used_percent": round(used, 1),
+                    "resets_at": int(resets) if resets else None,
+                    "exhausted": bool(used >= 99.9 and resets and now < resets),
                 })
 
         if out["windows"]:
             out["ok"] = True
-            out["captured_at"] = int(os.path.getmtime(f))
+            out["captured_at"] = int(best_ts if best_ts > 0 else _stat_mtime(best_file))
+            if any(w.get("exhausted") for w in out["windows"]):
+                out["note"] = "额度待重置"
             return out
 
-        now = time.time()
-        for hf in files[:10]:
-            try:
-                hobj = self._codex_tail(hf)
-            except OSError:
-                continue
-            hrl = ((hobj or {}).get("payload") or {}).get("rate_limits") or {}
-            if hrl.get("primary") or hrl.get("secondary"):
-                for key in ("primary", "secondary"):
-                    w = hrl.get(key)
-                    if not isinstance(w, dict):
-                        continue
-                    wm = _num(w.get("window_minutes"), 0) or 0
-                    resets = _num(w.get("resets_at"))
-                    k, label = _pick_win(wm * 60 if wm else None)
-                    if resets and now < resets:
-                        out["windows"].append({
-                            "key": k or key,
-                            "label": label or "WIN",
-                            "used_percent": 100.0,
-                            "resets_at": int(resets),
-                            "exhausted": True,
-                        })
-                    elif resets:
-                        out["windows"].append({
-                            "key": k or key,
-                            "label": label or "WIN",
-                            "used_percent": 0.0,
-                            "resets_at": int(resets),
-                        })
-                if out["windows"]:
-                    out["ok"] = True
-                    out["captured_at"] = int(os.path.getmtime(hf))
-                    out["note"] = "额度待重置"
-                    return out
         return out
 
     def _quota_claude(self) -> dict[str, Any]:
@@ -1631,20 +1672,25 @@ class AICollector:
 
         db_roll_mt = _stat_mtime(db_roll) if (db_roll and os.path.isfile(db_roll)) else 0.0
         disc_roll_mt = _stat_mtime(disc_roll)
-        if db_roll_mt >= disc_roll_mt and db_roll_mt > 0:
+        db_upd = float(db_info.get("updated_at") or 0.0)
+        db_effective_ts = max(db_roll_mt, db_upd) if (db_roll and os.path.isfile(db_roll)) else 0.0
+
+        # Compare max(db_roll_mt, db_upd) against disc_roll_mt because Windows NTFS freezes
+        # st_mtime on long-lived open rollout file handles while SQLite updated_at stays live.
+        if db_effective_ts >= disc_roll_mt and db_effective_ts > 0:
             sess_path = db_roll
-            roll_mt = db_roll_mt
+            roll_mt = db_effective_ts
         else:
             sess_path = disc_roll
             roll_mt = disc_roll_mt
 
-        db_upd = float(db_info.get("updated_at") or 0.0)
         last_ts = max(roll_mt, db_upd)
         age = (now - last_ts) if last_ts > 0 else 1e9
 
         parsed = self._cached_parse("codex", sess_path, self._parse_codex_session) if sess_path else {}
         db_turn_open = self._read_codex_turn_active_cached(db_info.get("thread_id", ""))
-        title = db_info.get("name") or win_title or db_info.get("project") or parsed.get("project") or ""
+        raw_title = db_info.get("name") or win_title or db_info.get("project") or parsed.get("project") or ""
+        title = _clean_text(raw_title, 28)
         turn_in_progress = bool(parsed.get("turn_in_progress")) or db_turn_open
         explicit_wait = bool(parsed.get("explicit_waiting"))
         final_question = str(parsed.get("final_question") or "")
