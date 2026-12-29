@@ -914,47 +914,107 @@ class AICollector:
 
         return out
 
+    @staticmethod
+    def _claude_plan_label() -> str:
+        cj = HOME / ".claude.json"
+        if not cj.is_file():
+            return "Claude Pro"
+        try:
+            oa = json.loads(cj.read_text(encoding="utf-8", errors="replace")).get("oauthAccount") or {}
+            ot = str(oa.get("organizationType") or oa.get("seatTier") or oa.get("organizationRateLimitTier") or "").lower()
+            if "max" in ot:
+                return "Claude Max"
+            if "team" in ot:
+                return "Claude Team"
+            if "enterprise" in ot:
+                return "Claude Enterprise"
+        except Exception:
+            pass
+        return "Claude Pro"
+
+    @staticmethod
+    def _claude_active_org() -> str:
+        for cfg_p in glob.glob(str(HOME / "AppData" / "Local" / "Claude-Data" / "*" / "config.json")):
+            try:
+                j = json.loads(Path(cfg_p).read_text(encoding="utf-8", errors="replace"))
+                org = str(j.get("lastActiveOrgUuid") or "").strip()
+                if org:
+                    return org
+            except Exception:
+                continue
+        cj = HOME / ".claude.json"
+        if cj.is_file():
+            try:
+                oa = json.loads(cj.read_text(encoding="utf-8", errors="replace")).get("oauthAccount") or {}
+                return str(oa.get("organizationUuid") or "").strip()
+            except Exception:
+                pass
+        return ""
+
     def _quota_claude(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"ok": False, "plan": "Claude Pro", "windows": []}
+        plan_name = self._claude_plan_label()
+        out: dict[str, Any] = {"ok": False, "plan": plan_name, "windows": []}
         store_dir = HOME / ".claude" / "plugins" / "store"
         cands = []
-        for pat in ("usage-band_*.json", "token-weather-usage_inline-*.json"):
+        for pat in ("usage-band*.json", "token-weather-usage*.json"):
             cands += glob.glob(str(store_dir / pat))
         cands.sort(key=os.path.getmtime, reverse=True)
-        for f in cands[:6]:
+        now = time.time()
+
+        for f in cands[:8]:
             try:
                 raw = json.loads(Path(f).read_text(encoding="utf-8", errors="replace"))
             except Exception:
                 continue
             quota = raw.get("usage-band:quota")
             if not quota and isinstance(raw.get("limits"), dict):
-                quota = {"at": raw["limits"].get("at"), "list_raw": raw["limits"].get("list") or []}
-            if not quota:
+                quota = {"at": raw["limits"].get("at"), "list": raw["limits"].get("list") or []}
+            if not isinstance(quota, dict):
                 continue
+
             for k, label in (("five_hour", "5H"), ("seven_day", "7D")):
                 v = quota.get(k)
                 if isinstance(v, dict) and _num(v.get("used_percent")) is not None:
+                    ra = _num(v.get("resets_at"))
+                    if ra and ra > 1e12:
+                        ra = ra / 1000.0
+                    used = round(_num(v["used_percent"], 0.0) or 0.0, 1)
                     out["windows"].append({
                         "key": k,
                         "label": label,
-                        "used_percent": round(_num(v["used_percent"], 0.0) or 0.0, 1),
-                        "resets_at": int(_num(v.get("resets_at")) or 0) or None,
+                        "used_percent": used,
+                        "resets_at": int(ra) if ra else None,
+                        "exhausted": bool(used >= 99.9 and ra and now < ra),
                     })
-            for it in quota.get("list_raw") or []:
+
+            for it in (quota.get("list") or quota.get("list_raw") or []):
+                if not isinstance(it, dict):
+                    continue
                 kind = it.get("kind")
                 if kind in ("five_hour", "seven_day") and not any(w["key"] == kind for w in out["windows"]):
+                    pct = _num(it.get("percentUsed"))
+                    if pct is None:
+                        continue
+                    ra = _iso_to_epoch(it.get("resetsAt"))
+                    used = round(pct, 1)
                     out["windows"].append({
                         "key": kind,
                         "label": "5H" if kind == "five_hour" else "7D",
-                        "used_percent": round(_num(it.get("percentUsed"), 0.0) or 0.0, 1),
-                        "resets_at": _iso_to_epoch(it.get("resetsAt")),
+                        "used_percent": used,
+                        "resets_at": ra,
+                        "exhausted": bool(used >= 99.9 and ra and now < ra),
                     })
+
             if out["windows"]:
+                order = {"five_hour": 0, "seven_day": 1}
+                out["windows"].sort(key=lambda x: order.get(x["key"], 9))
                 out["ok"] = True
-                hint = _num(quota.get("at"))
-                out["captured_at"] = int(hint / 1000) if (hint and hint > 1e12) else int(os.path.getmtime(f))
+                hint = _num(quota.get("at")) or _num(quota.get("ts"))
+                out["captured_at"] = int(hint / 1000) if (hint and hint > 1e12) else (int(hint) if hint else int(os.path.getmtime(f)))
                 return out
 
+        # Fallback: Claude Desktop's 15-min plan-usage-history.json (contains fh/sd %, no resets_at)
+        active_org = self._claude_active_org()
         hist_files = sorted(
             glob.glob(str(HOME / "AppData" / "Local" / "Claude-Data" / "*" / "plan-usage-history.json")),
             key=os.path.getmtime,
@@ -964,12 +1024,19 @@ class AICollector:
             try:
                 j = json.loads(Path(hf).read_text(encoding="utf-8", errors="replace"))
                 samples = j.get("samples") or []
-                non_empty = [s for s in samples if isinstance(s, dict) and isinstance(s.get("u"), dict) and ("fh" in s["u"] or "sd" in s["u"])]
+                non_empty = [
+                    s for s in samples
+                    if isinstance(s, dict) and isinstance(s.get("u"), dict) and ("fh" in s["u"] or "sd" in s["u"])
+                ]
                 if not non_empty:
                     continue
+                if active_org:
+                    org_samples = [s for s in non_empty if str(s.get("org") or "") == active_org]
+                    if org_samples:
+                        non_empty = org_samples
                 last = non_empty[-1]
                 ts_sec = int((_num(last.get("t"), 0) or 0) / 1000)
-                age_h = (time.time() - ts_sec) / 3600.0 if ts_sec else 999
+                age_h = (now - ts_sec) / 3600.0 if ts_sec else 999
                 u = last["u"]
                 if "fh" in u:
                     fh_val = _num(u.get("fh"), 0.0) or 0.0
@@ -977,7 +1044,7 @@ class AICollector:
                         "key": "five_hour",
                         "label": "5H",
                         "used_percent": round(fh_val, 1),
-                        "resets_at": (ts_sec + 18000) if (ts_sec and age_h < 5.0) else None,
+                        "resets_at": None,
                     })
                 if "sd" in u:
                     sd_val = _num(u.get("sd"), 0.0) or 0.0
@@ -993,6 +1060,9 @@ class AICollector:
                     d_str = dt.datetime.fromtimestamp(ts_sec).strftime("%m-%d %H:%M") if ts_sec else ""
                     out["stale"] = True
                     out["note"] = f"历史采样 {d_str}"
+                else:
+                    t_str = dt.datetime.fromtimestamp(ts_sec).strftime("%H:%M") if ts_sec else ""
+                    out["note"] = f"15分采样 {t_str} · 重载插件显重置"
                 return out
             except Exception:
                 continue
@@ -1950,52 +2020,132 @@ class AICollector:
         return cls._parse_codex_rows(rows, project=project)
 
     # --- Claude ---
+    @staticmethod
+    def _read_claude_live_session() -> dict[str, Any]:
+        """
+        Read active ~/.claude/sessions/<pid>.json (authoritative live status: busy/idle,
+        sessionId, title, cwd — immune to Windows NTFS frozen mtime).
+        """
+        sdir = HOME / ".claude" / "sessions"
+        if not sdir.is_dir():
+            return {}
+        live: list[dict[str, Any]] = []
+        try:
+            with os.scandir(sdir) as it:
+                for e in it:
+                    if not (e.is_file() and e.name.endswith(".json")):
+                        continue
+                    try:
+                        j = json.loads(Path(e.path).read_text(encoding="utf-8", errors="replace"))
+                    except Exception:
+                        continue
+                    pid = int(_num(j.get("pid"), 0) or 0)
+                    if not pid or not psutil.pid_exists(pid):
+                        continue
+                    upd = _num(j.get("updatedAt"), 0.0) or _num(j.get("statusUpdatedAt"), 0.0) or 0.0
+                    if upd > 1e12:
+                        upd = upd / 1000.0
+                    live.append({
+                        "pid": pid,
+                        "session_id": str(j.get("sessionId") or "").strip(),
+                        "name": str(j.get("name") or "").strip(),
+                        "cwd": str(j.get("cwd") or "").strip(),
+                        "status": str(j.get("status") or "").strip().lower(),
+                        "updated_at": upd,
+                        "file_mtime": e.stat().st_mtime,
+                    })
+        except OSError:
+            return {}
+        if not live:
+            return {}
+        # Prefer busy sessions, then most recently updated
+        live.sort(key=lambda x: (1 if x["status"] == "busy" else 0, max(x["updated_at"], x["file_mtime"])), reverse=True)
+        return live[0]
+
+    @staticmethod
+    def _find_claude_jsonl_by_session_id(session_id: str) -> str:
+        if not session_id:
+            return ""
+        proj_root = HOME / ".claude" / "projects"
+        if not proj_root.is_dir():
+            return ""
+        target_name = f"{session_id}.jsonl"
+        try:
+            with os.scandir(proj_root) as it:
+                for e in it:
+                    if not e.is_dir():
+                        continue
+                    cand = os.path.join(e.path, target_name)
+                    if os.path.isfile(cand):
+                        return cand
+        except OSError:
+            pass
+        return ""
+
     def _inspect_claude(
         self, now: float, running: bool, win_title: str, active_win: float, wait_win: float
     ) -> dict[str, Any]:
-        jl_path = self._discovered_paths.get("claude_jl", "")
+        live_sess = self._read_claude_live_session()
+        sess_jl = self._find_claude_jsonl_by_session_id(live_sess.get("session_id", "")) if live_sess else ""
+
+        jl_path = sess_jl or self._discovered_paths.get("claude_jl", "")
         meta_path = self._discovered_paths.get("claude_meta", "")
         jl_mt = _stat_mtime(jl_path)
         meta_mt = _stat_mtime(meta_path)
+        live_ts = max(float(live_sess.get("updated_at") or 0.0), float(live_sess.get("file_mtime") or 0.0)) if live_sess else 0.0
 
         meta_info = self._cached_parse("claude_meta", meta_path, self._parse_claude_meta) if meta_path else {}
         jl_info = self._cached_parse("claude_jl", jl_path, self._parse_claude_jsonl) if jl_path else {}
 
-        last_ts = max(jl_mt, meta_mt, float(meta_info.get("last_activity_ts") or 0.0))
+        last_ts = max(jl_mt, meta_mt, live_ts, float(meta_info.get("last_activity_ts") or 0.0))
         age = (now - last_ts) if last_ts > 0 else 1e9
 
-        title = meta_info.get("title") or win_title or jl_info.get("project") or meta_info.get("project") or ""
+        raw_title = (
+            (live_sess.get("name") if live_sess else "")
+            or jl_info.get("custom_title")
+            or meta_info.get("title")
+            or win_title
+            or jl_info.get("project")
+            or meta_info.get("project")
+            or ""
+        )
+        title = _clean_text(raw_title, 28)
+
+        live_status = (live_sess.get("status") or "") if live_sess else ""
+        sess_is_busy = live_status == "busy"
+        sess_is_idle = live_status == "idle"
         explicit_wait = bool(jl_info.get("explicit_waiting")) or bool(meta_info.get("awaiting_person"))
         final_question = str(jl_info.get("final_question") or "")
 
         waiting = False
         question_text = ""
-        if explicit_wait and running and age <= wait_win:
+        if explicit_wait and (running or age <= wait_win):
             waiting = True
             q_body = jl_info.get("explicit_question") or final_question or "等待你的确认或回复"
             question_text = _join_status_parts([f"【{title}】" if title else "", q_body])
-        elif (not jl_info.get("turn_in_progress")) and final_question and running and age <= wait_win:
+        elif (not sess_is_busy) and (sess_is_idle or not jl_info.get("turn_in_progress")) and final_question and running and age <= wait_win:
             waiting = True
             question_text = _join_status_parts([f"【{title}】" if title else "", final_question])
 
         working = False
         status_text = ""
         if not waiting:
-            if jl_path and jl_mt >= meta_mt and jl_info.get("turn_in_progress") and age <= (120 if running else active_win):
+            if sess_is_busy and running:
                 working = True
-            elif meta_info.get("turn_in_progress") and running and age <= 90:
+            elif jl_path and jl_mt >= meta_mt and jl_info.get("turn_in_progress") and not sess_is_idle and age <= (180 if running else active_win):
                 working = True
-            elif running and age <= active_win:
+            elif meta_info.get("turn_in_progress") and running and not sess_is_idle and age <= 90:
+                working = True
+            elif running and not sess_is_idle and age <= active_win:
                 working = True
             if working:
                 parts: list[str] = []
                 if title:
                     parts.append(f"【{title}】")
+                # Prefer Claude's human-readable progress text over raw English tool descriptions
                 if jl_info.get("report"):
                     parts.append(jl_info["report"])
-                if jl_info.get("action"):
-                    parts.append(jl_info["action"])
-                status_text = _join_status_parts(parts) or (f"【{title}】正在执行任务" if title else "正在执行任务")
+                status_text = _join_status_parts(parts) or (f"【{title}】正在推进任务…" if title else "正在推进任务…")
 
         return {
             "last_ts": last_ts if last_ts > 0 else None,
@@ -2027,53 +2177,113 @@ class AICollector:
 
     @classmethod
     def _parse_claude_jsonl(cls, path: str) -> dict[str, Any]:
-        rows = _read_jsonl_tail(path, max_bytes=131072, max_lines=60)
-        if not rows:
-            return {}
-        last = rows[-1]
-        last_msg = last.get("message") if isinstance(last.get("message"), dict) else {}
-        stop_reason = last_msg.get("stop_reason")
-        turn_in_progress = not (last.get("type") == "assistant" and stop_reason == "end_turn")
-
+        """
+        Fast backwards scanner up to 24 MB that skips huge (>160 KB) base64 image
+        tool_result / api-request-blob lines without parsing them, so real Chinese
+        assistant progress messages and AskUserQuestion calls are always found quickly.
+        """
         project = ""
+        custom_title = ""
         report = ""
         raw_text = ""
-        action = ""
         explicit_waiting = False
         explicit_question = ""
-        for r in reversed(rows):
-            if not project and r.get("cwd"):
-                project = os.path.basename(str(r["cwd"]).rstrip("\\/"))
-            msg = r.get("message") if isinstance(r.get("message"), dict) else {}
-            content = msg.get("content")
-            if msg.get("role") == "assistant" and isinstance(content, list):
-                for b in reversed(content):
-                    if not isinstance(b, dict):
-                        continue
-                    bt = b.get("type")
-                    if bt == "text" and not raw_text and b.get("text"):
-                        raw_text = str(b["text"])
-                        report = _clean_text(raw_text, 90)
-                    elif bt == "tool_use":
-                        tname = str(b.get("name") or "")
-                        inp = b.get("input") if isinstance(b.get("input"), dict) else {}
-                        if turn_in_progress and tname.lower() in _ASK_TOOL_NAMES and not explicit_waiting:
-                            explicit_waiting = True
-                            explicit_question = _extract_ask_tool_question(inp)
-                        if not action:
-                            action = cls._format_tool_action(tname, inp)
-            if raw_text and action:
-                break
+        turn_in_progress: bool | None = None
+        saw_user_after_ask = False
 
+        max_scan = 24 * 1024 * 1024
+        chunk_size = 524288
+        scanned = 0
+        carry = b""
+
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(0, 2)
+                pos = fh.tell()
+                while pos > 0 and scanned < max_scan:
+                    step = min(chunk_size, pos)
+                    pos -= step
+                    scanned += step
+                    fh.seek(pos)
+                    buf = fh.read(step) + carry
+                    lines = buf.split(b"\n")
+                    carry = lines[0] if pos > 0 else b""
+                    cand_lines = lines[1:] if pos > 0 else lines
+
+                    for raw_ln in reversed(cand_lines):
+                        ln_len = len(raw_ln)
+                        if ln_len < 12 or ln_len > 163840:
+                            # Skip empty lines and huge base64 image / api-request-blob lines
+                            if b'"type":"user"' in raw_ln[:80] and turn_in_progress is None:
+                                turn_in_progress = True
+                                saw_user_after_ask = True
+                            continue
+                        if (
+                            b'"assistant"' not in raw_ln
+                            and b'"custom-title"' not in raw_ln
+                            and b'"user"' not in raw_ln
+                        ):
+                            continue
+                        try:
+                            r = json.loads(raw_ln.decode("utf-8", errors="replace"))
+                        except Exception:
+                            continue
+                        if not isinstance(r, dict):
+                            continue
+
+                        rt = r.get("type")
+                        if rt == "custom-title" and not custom_title and r.get("customTitle"):
+                            custom_title = str(r["customTitle"]).strip()
+                            continue
+                        if not project and r.get("cwd"):
+                            project = os.path.basename(str(r["cwd"]).rstrip("\\/"))
+
+                        if rt == "user":
+                            if turn_in_progress is None:
+                                turn_in_progress = True
+                            saw_user_after_ask = True
+                            continue
+
+                        if rt == "assistant":
+                            msg = r.get("message") if isinstance(r.get("message"), dict) else {}
+                            stop_reason = msg.get("stop_reason")
+                            if turn_in_progress is None:
+                                turn_in_progress = (stop_reason != "end_turn")
+                            content = msg.get("content")
+                            if isinstance(content, list):
+                                for b in reversed(content):
+                                    if not isinstance(b, dict):
+                                        continue
+                                    bt = b.get("type")
+                                    if bt == "text" and not raw_text and b.get("text"):
+                                        txt = str(b["text"]).strip()
+                                        if txt:
+                                            raw_text = txt
+                                            report = _clean_text(txt, 165)
+                                    elif bt == "tool_use":
+                                        tname = str(b.get("name") or "").lower()
+                                        if (not saw_user_after_ask) and tname in _ASK_TOOL_NAMES and not explicit_waiting:
+                                            inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                                            explicit_waiting = True
+                                            explicit_question = _extract_ask_tool_question(inp)
+
+                    if raw_text and turn_in_progress is not None and (custom_title or scanned >= 2 * 1024 * 1024):
+                        break
+        except OSError:
+            return {}
+
+        if turn_in_progress is None:
+            turn_in_progress = False
         final_question = _extract_user_question(raw_text) if (not turn_in_progress and raw_text) else ""
         return {
             "project": project,
+            "custom_title": custom_title,
             "turn_in_progress": turn_in_progress,
             "explicit_waiting": explicit_waiting,
             "explicit_question": explicit_question,
             "final_question": final_question,
             "report": report,
-            "action": action,
+            "action": "",
         }
 
     # ------------------------------------------------------------------
